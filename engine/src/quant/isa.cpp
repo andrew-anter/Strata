@@ -56,6 +56,16 @@ int isa_cap() {
     return 3;
 }
 
+// STRATA_TU106_AVX512=0 disables the AVX-512BW (non-VNNI) tier and restores AVX-2 (on by default).
+bool avx512bw_enabled() noexcept {
+    static const bool on = [] {
+        if (const char* f = std::getenv("STRATA_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
+        const char* e = std::getenv("STRATA_TU106_AVX512");
+        return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+    }();
+    return on;
+}
+
 Caps probe() {
     Caps c;
 #ifdef STRATA_QUANT_X86
@@ -114,6 +124,7 @@ const Caps& caps() noexcept {
 Isa best_isa() noexcept {
     const Caps& c = caps();
     if (c.avx512 && c.avx512_vnni) return Isa::Avx512;
+    if (c.avx512 && avx512bw_enabled()) return Isa::Avx512Bw;
     if (c.avx2) return Isa::Avx2;
     if (c.avx) return Isa::Avx1;
     if (c.neon && c.dotprod) return Isa::Neon;   // the tier is ggml-cpu's dotprod flavour (the i8mm two-row code is not in it)
@@ -135,6 +146,7 @@ bool isa_ok(Isa i) noexcept {
         case Isa::Neon: return c.neon && c.dotprod;
         case Isa::Avx1: return c.avx;
         case Isa::Avx2: return c.avx2;
+        case Isa::Avx512Bw: return c.avx512 && !c.avx512_vnni && avx512bw_enabled();   // a VNNI CPU keeps its own tiers
         case Isa::Avx512: return c.avx512 && c.avx512_vnni;
     }
     return false;
@@ -146,6 +158,7 @@ const char* isa_name(Isa i) noexcept {
         case Isa::Neon: return "neon";
         case Isa::Avx1: return "avx";
         case Isa::Avx2: return "avx2";
+        case Isa::Avx512Bw: return "avx512bw";
         case Isa::Avx512: return "avx512";
     }
     return "?";

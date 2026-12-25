@@ -37,6 +37,15 @@ struct QsaAttnPools {
 #if defined(STRATA_KV_FP8)
     bool fp8 = kv_fp8_enabled();
 #endif
+    /// Last, so the brace initialisers that name the fields in order keep theirs.  A streamed INT8 layer's host copy
+    /// (kv_stream.hpp), the identity layout `[block][kv_head][page_size][head_dim]`: where the page table has no slot for a
+    /// block (page -1: the resolve could not make it resident), attn_chunk_q8_tu_kernel (core/tu106_qsa.hpp) reads the cell's
+    /// row from here over PCIe instead of masking it - the output of the same call with every block resident.  Null elsewhere:
+    /// such a cell is masked, as every other kernel masks it.
+    const int8_t* host_k_q = nullptr;
+    const int8_t* host_v_q = nullptr;
+    const uint16_t* host_k_scale = nullptr;
+    const uint16_t* host_v_scale = nullptr;
 };
 /// True when the pools hold E4M3 bytes (--kv fp8); constant false in a build without STRATA_KV_FP8.
 STRATA_KVF8_HD bool qsa_pools_fp8(const QsaAttnPools& p) {
@@ -82,7 +91,8 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
 /// For src/kernels/qsa_merge_daily_parity.cpp only: qsa_decode_attn_batch's two passes apart, whatever the environment
 /// says.  `chunks_only` runs the chunk pass into `scratch` with `daily_chunk` 0: attn_chunk_kernel (upstream's default),
-/// 1: the Daily's (attn_chunk_kernel_pre75, what STRATA_ATTN_DAILY=1 picks on CUDA).  `merge_only` merges those
+/// 1: the Daily's (attn_chunk_kernel_pre75, what STRATA_ATTN_DAILY=1 picks on CUDA); int8 pools on CUDA also 2:
+/// attn_chunk_q8_v3_kernel (the Turing default), 3: attn_chunk_q8_tu_kernel (STRATA_TU106_QSA).  `merge_only` merges those
 /// partials with `v2` 0: attn_merge_kernel, 1: attn_merge_v2_kernel (STRATA_ATTN_MERGE_V2, on with STRATA_ATTN_DAILY).
 /// Width must not exceed an unaligned cap (the chunk pass keeps its upstream contract); for aligned caps the grid
 /// bounds widths above cap.  One input can go through every pair and the outputs be compared bit for bit.

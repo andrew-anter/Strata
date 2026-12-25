@@ -21,8 +21,15 @@
 // experts per token, uniform (--skew=0, as the timing part of prefill_fused_iq_test.cpp) or Zipf-skewed (--skew=S: expert e has weight (e+1)^-S).
 //
 //   prefill_expert_paths_bench [--shape=flash|q36|N,FF,E,K] [--tokens=2048,4096,8192,20000] [--only=NAME]... [--all] [--list]
-//       [--repeats=7] [--warm-ms=1000] [--skew=S] [--experts=E] [--sample=96] [--seed=N] [--grouped] [--no-mmq] [--no-fused] [--no-fp16] [--no-ref] [--quick]
-//   Exit 0 when it ran, 1 on an error, 77 without a device (ctest skip).  One machine-readable line per cell starts with "RESULT ".
+//       [--repeats=7] [--warm-ms=1000] [--skew=S] [--experts=E] [--sample=96] [--seed=N] [--grouped] [--no-mmq] [--no-fused] [--no-fp16] [--no-ref] [--quick] [--seq[=R]]
+//   --seq[=R]  no whole-layer cell: the FP16 path's per-expert sequence alone (run_seq_cell) at R rows an expert (128: a 4,096-token chunk of the q36 shape gives that
+//              on average), --tokens being those row counts and --experts the number of experts (8).  On a card a live engine shares (tens of MiB free): the experts.
+//              blobs, the two-slot dequantize ring, one expert's rows and a small Gemm workspace are all it allocates.  On cc 7.5 it also times the dequantize alone, the
+//              one-warp kernels against Turing's (STRATA_TU106_PF_DQ), and compares every value; --seq alone takes the GSQ-RCO IQ pack's layer pairs.
+//              --arms=a,b,..  with --seq: only these sequence arms run (0 old, 1 new, 2 ovl, 3 pipe, 4 split).
+//              --real-pack=... --real-gguf=... with --seq and no --real: a cell per layer of the pack that has the pair (--real-layers picks), on its experts
+//              0 .. --experts - 1 (the rows are made: no dump of the engine's own is read).
+// Exit 0 when it ran, 1 on an error, 77 without a device (ctest skip).  One machine-readable line per cell starts with "RESULT ".
 //
 // What it does not capture of a real run: expert streaming (every expert is resident here), the engine's chunking of a long prompt (one chunk of T tokens),
 // attention / GDN / dense layers, the drafter, the KV cache, and the host-side planning between layers.
@@ -607,6 +614,9 @@ struct Opts {
     std::vector<int> i8_tms;   // --i8-tm=2,3,4: one extra I8 column per tile-row count (STRATA_I8_TM set around each run)
     bool dense = false, tokens_set = false, all = false, list = false, grouped = false, i8 = false, no_grp = false, no_mmq = false, no_fused = false, no_fp16 = false, no_ref = false, quick = false, gsq_rco = false, require_fused = false;
     int repeats = 7, sample = 96, experts = 0;
+    int seq_rows = -1;   // --seq[=R]: the per-expert sequence alone (run_seq_cell) at R rows an expert, the default 128
+    std::vector<int> seq_arms;   // --arms=a,b,..: with --seq, only these sequence arms (run_seq_cell's list) run
+    bool probe = false;  // --probe: whether a CUDA context, a stream and 1 MiB fit on the card, then stop
     float warm_ms = 1000.0f;
     double skew = 0;
     unsigned seed = 1360;
@@ -685,11 +695,31 @@ const std::vector<Pair>& all_pairs() {
         {GGML_TYPE_Q5_K, GGML_TYPE_Q2_K, "Q5_K / Q2_K"},         {GGML_TYPE_IQ4_XS, GGML_TYPE_Q3_K, "IQ4_XS / Q3_K"},
         {GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS, "Q4_K / IQ4_XS"},     {GGML_TYPE_Q2_K, GGML_TYPE_Q2_0, "Q2_K / Q2_0"},
         {GGML_TYPE_Q4_K, GGML_TYPE_Q3_K, "Q4_K / Q3_K"},         {GGML_TYPE_Q5_K, GGML_TYPE_Q3_K, "Q5_K / Q3_K"},
+        // the GSQ-RCO IQ packs' routed experts (Qwen4-35B-A3B IQ3_XXS; every down an i-quant of the same family): the pack's 13 layer pairs
+        {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, "IQ3_S / IQ3_S"},         {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S, "IQ3_S / IQ2_S"},
+        {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_S, "IQ2_S / IQ3_S"},         {GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_S, "IQ2_S / IQ2_S"},
+        {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, "IQ2_S / IQ3_XXS"},     {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, "IQ3_XXS / IQ3_S"},
+        {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, "IQ3_XXS / IQ3_XXS"}, {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S, "IQ2_XXS / IQ3_S"},
+        {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, "IQ2_XXS / IQ2_XS"},   {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_S, "IQ2_XS / IQ3_S"},
+        {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, "IQ2_XS / IQ3_XXS"},   {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, "IQ2_XS / IQ2_S"},
+        {GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, "IQ1_M / IQ2_XXS"},
         // NVFP4 (ModelOpt packs: Strata's GPTQ pack, NVIDIA's): NVFP4 gate/up and down, the blob's tail = the per-expert scales
         {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"}};
     return pairs;
 }
 constexpr int kDefaultPairs = 4;   // pairs[0..3]
+// the 13 layer pairs of the GSQ-RCO IQ3_XXS pack of Qwen4-35B-A3B (the pack's native_experts.txt: every routed expert an i-quant, the downs of the same family)
+bool gsq_pack_pair(int gu, int d) {
+    switch (gu) {
+        case GGML_TYPE_IQ2_XXS: return d == GGML_TYPE_IQ2_XS || d == GGML_TYPE_IQ3_S;
+        case GGML_TYPE_IQ2_XS: return d == GGML_TYPE_IQ3_XXS || d == GGML_TYPE_IQ3_S || d == GGML_TYPE_IQ2_S;
+        case GGML_TYPE_IQ2_S: return d == GGML_TYPE_IQ3_XXS || d == GGML_TYPE_IQ3_S || d == GGML_TYPE_IQ2_S;
+        case GGML_TYPE_IQ3_XXS: return d == GGML_TYPE_IQ3_XXS || d == GGML_TYPE_IQ3_S;
+        case GGML_TYPE_IQ3_S: return d == GGML_TYPE_IQ3_S || d == GGML_TYPE_IQ2_S;
+        case GGML_TYPE_IQ1_M: return d == GGML_TYPE_IQ2_XXS;
+        default: return false;
+    }
+}
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 struct Card {
@@ -698,6 +728,429 @@ struct Card {
     size_t total = 0;
     bool hip = false;
 };
+#if !defined(FB_HIP)
+// The FP16 path's dequantize of this pair's experts (iq_dequant_gu_f16 + iq_dequant_f16, the two calls of prefill.cpp's compute lambda), the
+// one-warp-per-super-block kernels and Turing's dequant_tu106_kernel (STRATA_TU106_PF_DQ) on the same blobs, side by side: every value of
+// every expert compared (memcmp: the Turing kernels give the same bytes), then the time of one expert's two calls, the arms alternating.
+struct DqOut {
+    bool run = false, same = false;
+    // an expert's gate/up + down, and its gate/up alone: the minimum over the rounds (the primary number: the desktop shares the card) and the median
+    double old_us = 0, new_us = 0, old_gu_us = 0, new_gu_us = 0, old_us_med = 0, new_us_med = 0, old_gu_med = 0, new_gu_med = 0;
+    double old_down_us = 0, new_down_us = 0;
+    // Turing's dequantize at 1 and at 2 blocks a multiprocessor (the default grid is 4): the minimum
+    double c1_us = 0, c2_us = 0, c1_gu_us = 0, c2_gu_us = 0, c1_down_us = 0, c2_down_us = 0;
+};
+// the dequantize timed four ways: the one-warp kernels, Turing's at its default grid, Turing's at 1 and at 2 blocks a multiprocessor
+constexpr int kDqArms = 4;
+DqOut run_dq(const Pair& p, const Geo& geo, const Shape& s, const std::vector<const uint8_t*>& blob, const Opts& o, cudaStream_t st) {
+    DqOut out;
+    const int N = s.N, FF = s.FF;
+    const size_t gu_vals = (size_t) s.FF2() * N, d_vals = (size_t) N * FF;
+    try {
+        Dev a(gu_vals * 2 + d_vals * 2);   // one buffer: each kernel's bytes read back before the other's run (a card a live engine shares has tens of MiB)
+        std::vector<uint16_t> ha(gu_vals + d_vals), hb(gu_vals + d_vals);
+        auto one = [&](int force, void* dst, int32_t e) {   // force: 0 the one-warp kernels, 1 Turing's
+            const uint8_t* bl = blob[(size_t) e];
+            kern::iq_dequant_tu106_force(force);
+            kern::iq_dequant_gu_f16((int) p.gu, bl, bl + geo.up_off, FF, N, (uint16_t*) dst, st, nullptr);
+            kern::iq_dequant_f16((int) p.d, bl + geo.down_off, (int64_t) d_vals, (uint16_t*) dst + gu_vals, st, nullptr);
+        };
+        out.same = true;
+        for (int e = 0; e < s.E && out.same; ++e) {
+            for (int pass = 0; pass < 2 && (pass == 0 || out.same); ++pass) {
+                ck(cudaMemsetAsync(a.p, 0x5a, a.n, st), "dq sentinel");   // on st: the kernels' stream (cudaMemset would be the legacy stream's, unordered with a non-blocking one)
+                one(1 - pass, a.p, e);
+                ck(cudaGetLastError(), "dq launch");
+                ck(cudaStreamSynchronize(st), "dq sync");
+                ck(cudaMemcpy(pass ? hb.data() : ha.data(), a.p, ha.size() * 2, cudaMemcpyDeviceToHost), "dq read back");
+            }
+            out.same = std::memcmp(ha.data(), hb.data(), ha.size() * 2) == 0;
+            if (!out.same) {   // which values: how many, and the first ones (matrix, row, column, both bytes as fp16)
+                size_t nbad = 0;
+                for (size_t i = 0; i < ha.size() && nbad < 8; ++i) {
+                    if (ha[i] == hb[i]) continue;
+                    ++nbad;
+                    std::printf("   expert %d: value %zu%s row %zu col %zu: the one-warp kernels %04x (%.6g), Turing %04x (%.6g)\n", e, i, i < gu_vals ? " (gate/up)" : " (down)",
+                                i < gu_vals ? i / (size_t) N : (i - gu_vals) / (size_t) FF, i < gu_vals ? i % (size_t) N : (i - gu_vals) % (size_t) FF,
+                                (unsigned) hb[i], (double) ggml_fp16_to_fp32(hb[i]), (unsigned) ha[i], (double) ggml_fp16_to_fp32(ha[i]));
+                }
+                size_t total = 0;
+                for (size_t i = 0; i < ha.size(); ++i) total += ha[i] != hb[i];
+                std::printf("   expert %d: %zu of %zu values differ\n", e, total, ha.size());
+            }
+        }
+        kern::iq_dequant_tu106_force(-1);
+        cudaEvent_t ev[3];
+        for (cudaEvent_t& x : ev) ck(cudaEventCreate(&x), "event");
+        std::vector<float> tg[kDqArms], td[kDqArms];   // a round's gate/up (down) time over all the experts, per arm
+        auto round = [&](int r) {
+            for (int k = 0; k < kDqArms; ++k) {   // an arm: the E experts' gate/up dequantizes back to back, then their down ones (no launch gap inside a mark pair)
+                const int arm = (k + r) % kDqArms;
+                kern::iq_dequant_tu106_force(arm == 0 ? 0 : 1);
+                kern::iq_dequant_tu106_side_stream(st, arm == 2 ? 1 : arm == 3 ? 2 : 0);   // the grid of the launches on st
+                ck(cudaEventRecord(ev[0], st), "record");
+                for (int e = 0; e < s.E; ++e) kern::iq_dequant_gu_f16((int) p.gu, blob[(size_t) e], blob[(size_t) e] + geo.up_off, FF, N, (uint16_t*) a.p, st, nullptr);
+                ck(cudaEventRecord(ev[1], st), "record");
+                for (int e = 0; e < s.E; ++e) kern::iq_dequant_f16((int) p.d, blob[(size_t) e] + geo.down_off, (int64_t) d_vals, (uint16_t*) a.p + gu_vals, st, nullptr);
+                ck(cudaEventRecord(ev[2], st), "record");
+                ck(cudaEventSynchronize(ev[2]), "sync");
+                float t = 0;
+                ck(cudaEventElapsedTime(&t, ev[0], ev[1]), "elapsed");
+                tg[arm].push_back(t);
+                ck(cudaEventElapsedTime(&t, ev[1], ev[2]), "elapsed");
+                td[arm].push_back(t);
+            }
+            kern::iq_dequant_tu106_side_stream(nullptr, 0);
+            kern::iq_dequant_tu106_force(-1);
+        };
+        for (int r = 0, spent = 0; spent < (int) o.warm_ms;) {   // warm-up (~warm-ms: the clocks ramp up), not timed
+            const auto t0 = std::chrono::steady_clock::now();
+            round(r++);
+            spent += (int) std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+        for (int k = 0; k < kDqArms; ++k) { tg[k].clear(); td[k].clear(); }
+        for (int r = 0; r < o.repeats; ++r) round(r);
+        for (cudaEvent_t x : ev) cudaEventDestroy(x);
+        const double per = 1000.0 / s.E;   // ms over the experts -> us an expert
+        auto mn = [](const std::vector<float>& v) { return (double) *std::min_element(v.begin(), v.end()); };
+        const double og = median(tg[0]) * per, ng = median(tg[1]) * per, od = median(td[0]) * per, nd = median(td[1]) * per;
+        out.old_gu_med = og;
+        out.new_gu_med = ng;
+        out.old_gu_us = mn(tg[0]) * per;
+        out.new_gu_us = mn(tg[1]) * per;
+        out.old_down_us = mn(td[0]) * per;
+        out.new_down_us = mn(td[1]) * per;
+        out.old_us_med = og + od;
+        out.new_us_med = ng + nd;
+        out.old_us = out.old_gu_us + out.old_down_us;
+        out.new_us = out.new_gu_us + out.new_down_us;
+        out.c1_gu_us = mn(tg[2]) * per;
+        out.c1_down_us = mn(td[2]) * per;
+        out.c2_gu_us = mn(tg[3]) * per;
+        out.c2_down_us = mn(td[3]) * per;
+        out.c1_us = out.c1_gu_us + out.c1_down_us;
+        out.c2_us = out.c2_gu_us + out.c2_down_us;
+        out.run = true;
+    } catch (const std::exception& e) {
+        cudaGetLastError();
+        kern::iq_dequant_tu106_force(-1);
+        std::printf("   dequantize old/new: not measured (%s)\n", e.what());
+    }
+    return out;
+}
+#endif
+
+#if !defined(FB_HIP)
+// --seq: prefill.cpp's compute lambda, FP16 branch, expert after expert at `rows` rows an expert (a 4,096-token chunk of the q36 shape gives 128 on average), on the
+// engine's two-slot dequantize ring: iq_dequant_gu_f16 + iq_dequant_f16, Gemm::f16 (gate/up), swiglu_interleaved, Gemm::f16 (down).  The same experts five ways, the
+// arms alternating: old (the one-warp kernels, everything on the one stream), new (Turing's dequantize, the one stream), ovl (Turing's: the down matrix's dequantize on
+// a side stream under the gate/up GEMM - what STRATA_TU106_PF_OV runs in the engine), pipe (the next expert's whole dequantize on the side stream under this expert's
+// GEMMs) and split (the next expert's gate/up dequantize from the gate/up GEMM's end under the down GEMM, its down's under the next gate/up GEMM); the last two at one
+// block a multiprocessor, where they are fastest.  The dequantize alone as in run_dq, the two GEMMs alone beside.  On the card: the experts' blobs, the ring, one
+// expert's rows, the Gemm workspace - the whole-layer cells need more than a card a live engine shares has free.
+// `real`: the pack's own experts of one layer (expert e's blob; empty vectors for the rest), in place of the made ones
+void run_seq_cell(const Pair& p, const Shape& s, int M, const Opts& o, const Card& card, pf::Gemm& gemm, cudaStream_t st, const RealLayer* real = nullptr) {
+    const Geo geo(p, s);
+    const int N = s.N, FF = s.FF, FF2 = s.FF2(), E = s.E;
+    const int gu_t = (int) p.gu, d_t = (int) p.d;
+    if (!fits_blocks(p.gu, N) || !fits_blocks(p.d, FF)) { std::printf("== %s: skipped, the rows are not whole blocks of the format\n", p.name); return; }
+    strata::bench_blob::BlockLayout gu_lay;
+    if (!strata::bench_blob::layout_of(gu_t, gu_lay) || strata::bench_blob::perturb_offset(gu_lay, 15) >= geo.gu_row) {
+        std::printf("== %s: no block layout for gate/up type %d in bench_blob_layout.hpp: pair skipped\n", p.name, gu_t);
+        return;
+    }
+    std::printf("== %s  shape %s (%dx%d)  the sequence of one expert at %d rows, %d experts, top %d%s\n", p.name, s.name.c_str(), N, FF, M, E, s.K,
+                real ? ("  [the pack's real experts of layer " + std::to_string(real->layer) + "]").c_str() : "");
+    size_t free_at_start = 0, tot = 0;
+    cudaMemGetInfo(&free_at_start, &tot);
+    std::mt19937 rng(o.seed + (unsigned) p.gu * 7 + (unsigned) p.d);
+    size_t unit = type_size(p.gu);
+    while (unit % type_size(p.d) != 0 || unit % 16 != 0) unit += type_size(p.gu);
+    const size_t stride = (geo.bytes + unit - 1) / unit * unit;
+    Dev blobs((size_t) E * stride + 4096);
+    ck(cudaMemset(blobs.p, 0, blobs.n), "zero");
+    const std::vector<uint8_t> base = real ? std::vector<uint8_t>() : make_blob(p, geo, s, rng);
+    std::vector<const uint8_t*> blob((size_t) E);
+    for (int e = 0; e < E; ++e) {
+        std::vector<uint8_t> b = real ? real->blob[(size_t) e] : base;
+        if (b.size() != geo.bytes) throw std::runtime_error("expert blob: " + std::to_string(b.size()) + " bytes, the layout says " + std::to_string(geo.bytes));
+        if (!real) b[strata::bench_blob::perturb_offset(gu_lay, e)] ^= (uint8_t) e;
+        ck(cudaMemcpy(blobs.as<uint8_t>() + (size_t) e * stride, b.data(), geo.bytes, cudaMemcpyHostToDevice), "blob");
+        blob[(size_t) e] = blobs.as<uint8_t>() + (size_t) e * stride;
+    }
+    if (!kern::iq_supported(gu_t) || !kern::iq_supported(d_t)) { std::printf("   no FP16 path for this pair here: skipped\n"); return; }
+    const DqOut dq = run_dq(p, geo, s, blob, o, st);
+    if (!dq.run) return;
+    std::printf("   dequantize an expert (%u + %u values), min over the rounds [median]: gate/up + down old %.1f [%.1f] us, Turing %.1f [%.1f] us "
+                "(gate/up %.1f -> %.1f, down %.1f -> %.1f); Turing at 1 / 2 blocks a multiprocessor %.1f / %.1f us; the bytes are %s\n",
+                (unsigned) (FF2 * N), (unsigned) (N * FF), dq.old_us, dq.old_us_med, dq.new_us, dq.new_us_med, dq.old_gu_us, dq.new_gu_us, dq.old_down_us, dq.new_down_us,
+                dq.c1_us, dq.c2_us, dq.same ? "identical" : "DIFFERENT");
+    if (!dq.same) throw std::runtime_error("Turing's dequantize differs from the one-warp kernels");
+
+    // the rows: T tokens, T = E M / K, token t routed to the K experts of its group g = t % (E / K); expert e = g K + j has the M tokens t = g + m (E / K).  So the FP16
+    // sequence (an expert's gathered rows, as gather_rows16 lays them out: expert after expert) and the fused kernels (the same routing) compute the same
+    // (token, expert) pairs.  Needs E a multiple of K; else M tokens, each of them on every expert, and no fused arm
+    const bool routed = E % s.K == 0;
+    const int T = routed ? E * M / s.K : M, G = E / s.K;
+    const int64_t rows = (int64_t) E * M;
+    std::vector<float> x = make_x(T, N, rng);
+    std::vector<uint16_t> xs_h((size_t) rows * N);
+    auto token_of = [&](int e, int m) { return routed ? e / s.K + m * G : m; };
+    for (int e = 0; e < E; ++e)
+        for (int m = 0; m < M; ++m) {
+            const float* xr = x.data() + (size_t) token_of(e, m) * N;
+            for (int c = 0; c < N; ++c) xs_h[((size_t) e * M + m) * N + c] = ggml_fp32_to_fp16(xr[c]);
+        }
+    Dev xs(xs_h.size() * 2), gu((size_t) M * FF2 * 4), hh((size_t) M * FF * 2), dm((size_t) M * N * 4);
+    Dev rg[2] = {Dev((size_t) FF2 * N * 2), Dev((size_t) FF2 * N * 2)}, rd[2] = {Dev((size_t) N * FF * 2), Dev((size_t) N * FF * 2)};   // the ring (DQ = 2)
+    ck(cudaMemcpy(xs.p, xs_h.data(), xs_h.size() * 2, cudaMemcpyHostToDevice), "xs");
+    cudaStream_t side = nullptr;
+    ck(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking), "side stream");
+    cudaEvent_t ev[11];
+    ck(cudaEventCreate(&ev[0]), "event");   // the two timing marks
+    ck(cudaEventCreate(&ev[1]), "event");
+    for (int i = 2; i < 11; ++i) ck(cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming), "event");
+    cudaEvent_t &t0 = ev[0], &t1 = ev[1], &ec = ev[2];
+    cudaEvent_t *const ea = ev + 3, *const eb = ev + 5, *const eg = ev + 7, *const ed = ev + 9;
+    // per ring slot: the expert's gate/up dequantize is done (ea), its down's is (eb); its gate/up GEMM (eg), its down GEMM (ed) are done: the slot's buffer is free
+    // the steps.  force: 0 the one-warp kernels, 1 Turing's.  expert j's two dequantized matrices go to ring slot j % DQ
+    auto dq_gu = [&](int force, int j, cudaStream_t s) {
+        kern::iq_dequant_tu106_force(force);
+        kern::iq_dequant_gu_f16(gu_t, blob[(size_t) j], blob[(size_t) j] + geo.up_off, FF, N, rg[j % DQ].as<uint16_t>(), s, nullptr);
+    };
+    auto dq_d = [&](int force, int j, cudaStream_t s) {
+        kern::iq_dequant_tu106_force(force);
+        kern::iq_dequant_f16(d_t, blob[(size_t) j] + geo.down_off, (int64_t) N * FF, rd[j % DQ].as<uint16_t>(), s, nullptr);
+    };
+    auto g1 = [&](int j) { gemm.f16(xs.as<uint16_t>() + (size_t) j * M * N, rg[j % DQ].as<uint16_t>(), gu.as<float>(), M, FF2, N); pf::swiglu_interleaved(gu.as<float>(), hh.as<uint16_t>(), M, st); };
+    auto g2 = [&](int j) { gemm.f16(hh.as<uint16_t>(), rd[j % DQ].as<uint16_t>(), dm.as<float>(), M, N, FF); };
+    // arm 0: old; 1: new; 2: ovl (the side stream's dequantize at the default grid); 3: pipe; 4: split (the side stream's dequantize at 1 block a multiprocessor)
+    constexpr int NA = 5;
+    auto once = [&](int arm) {
+        ck(cudaEventRecord(t0, st), "record");
+        const int force = arm == 0 ? 0 : 1;
+        if (arm <= 1) {
+            for (int j = 0; j < E; ++j) { dq_gu(force, j, st); dq_d(force, j, st); g1(j); g2(j); }
+        } else {
+            const int c = arm == 2 ? 0 : 1;   // 0: the default grid
+            kern::iq_dequant_tu106_side_stream(side, c);
+            if (arm == 2) {
+                for (int j = 0; j < E; ++j) {   // as prefill.cpp's compute lambda: the down's dequantize waits for the gate/up's, the down GEMM for it
+                    dq_gu(force, j, st);
+                    ck(cudaEventRecord(ec, st), "record");
+                    ck(cudaStreamWaitEvent(side, ec, 0), "wait");
+                    dq_d(force, j, side);
+                    ck(cudaEventRecord(ec, side), "record");
+                    g1(j);
+                    ck(cudaStreamWaitEvent(st, ec, 0), "wait");
+                    g2(j);
+                }
+            } else if (arm == 3) {
+                dq_gu(force, 0, st);
+                dq_d(force, 0, st);
+                for (int j = 0; j < E; ++j) {
+                    if (j + 1 < E) {   // expert j + 1 into the ring slot expert j - 1 filled: ec says its GEMMs were issued, so the slot is free once they ran
+                        ck(cudaEventRecord(ec, st), "record");
+                        ck(cudaStreamWaitEvent(side, ec, 0), "wait");
+                        dq_gu(force, j + 1, side);
+                        ck(cudaEventRecord(ea[(j + 1) % DQ], side), "record");
+                        dq_d(force, j + 1, side);
+                        ck(cudaEventRecord(eb[(j + 1) % DQ], side), "record");
+                    }
+                    if (j > 0) ck(cudaStreamWaitEvent(st, ea[j % DQ], 0), "wait");
+                    g1(j);
+                    if (j > 0) ck(cudaStreamWaitEvent(st, eb[j % DQ], 0), "wait");
+                    g2(j);
+                }
+            } else {
+                dq_gu(force, 0, st);
+                dq_d(force, 0, st);
+                for (int j = 0; j < E; ++j) {
+                    if (j + 1 < E) {   // expert j + 1's gate/up: its ring slot was read by GEMM1(j - 1)
+                        if (j >= 1) ck(cudaStreamWaitEvent(side, eg[(j + 1) % DQ], 0), "wait");
+                        dq_gu(force, j + 1, side);
+                        ck(cudaEventRecord(ea[(j + 1) % DQ], side), "record");
+                    }
+                    if (j > 0) ck(cudaStreamWaitEvent(st, ea[j % DQ], 0), "wait");
+                    g1(j);
+                    ck(cudaEventRecord(eg[j % DQ], st), "record");
+                    if (j + 1 < E) {   // its down: read by GEMM2(j - 1)
+                        if (j >= 1) ck(cudaStreamWaitEvent(side, ed[(j + 1) % DQ], 0), "wait");
+                        dq_d(force, j + 1, side);
+                        ck(cudaEventRecord(eb[(j + 1) % DQ], side), "record");
+                    }
+                    if (j > 0) ck(cudaStreamWaitEvent(st, eb[j % DQ], 0), "wait");
+                    g2(j);
+                    ck(cudaEventRecord(ed[j % DQ], st), "record");
+                }
+            }
+            kern::iq_dequant_tu106_side_stream(nullptr, 0);
+        }
+        kern::iq_dequant_tu106_force(-1);
+        ck(cudaEventRecord(t1, st), "record");
+        ck(cudaEventSynchronize(t1), "sync");
+        float t = 0;
+        ck(cudaEventElapsedTime(&t, t0, t1), "elapsed");
+        return t;
+    };
+    // the GEMMs and the SwiGLU alone, on filled ring slots
+    dq_gu(1, 0, st);
+    dq_d(1, 0, st);
+    dq_gu(1, 1 % E, st);
+    dq_d(1, 1 % E, st);
+    kern::iq_dequant_tu106_force(-1);
+    auto once_gemm = [&] {
+        ck(cudaEventRecord(t0, st), "record");
+        for (int j = 0; j < E; ++j) { g1(j); g2(j); }
+        ck(cudaEventRecord(t1, st), "record");
+        ck(cudaEventSynchronize(t1), "sync");
+        float t = 0;
+        ck(cudaEventElapsedTime(&t, t0, t1), "elapsed");
+        return t;
+    };
+    std::vector<float> tg, t[NA];
+    uint64_t hash[NA] = {};
+    std::vector<float> back((size_t) M * N);
+    for (int r = 0; r < 4 + o.repeats; ++r) {   // four warm-up rounds (each arm's output read once), then the timed ones
+        const float tgm = once_gemm();
+        if (r >= 4) tg.push_back(tgm);
+        for (int k = 0; k < NA; ++k) {   // the first arm rotating
+            const int arm = (k + r) % NA;
+            if (!o.seq_arms.empty() && std::find(o.seq_arms.begin(), o.seq_arms.end(), arm) == o.seq_arms.end()) continue;
+            const float ta = once(arm);
+            if (r >= 4) {
+                t[arm].push_back(ta);
+            } else if (r == 3) {
+                ck(cudaMemcpy(back.data(), dm.p, back.size() * 4, cudaMemcpyDeviceToHost), "download");
+                uint64_t h = 1469598103934665603ull;
+                for (const float& v : back) { const uint32_t u = (const uint32_t&) v; h = (h ^ u) * 1099511628211ull; }
+                hash[arm] = h;
+            }
+        }
+    }
+    ck(cudaStreamDestroy(side), "side stream");
+    bool same = true;
+    for (int k = 1; k < NA; ++k) same = same && (t[k].empty() || hash[0] == hash[k]);
+    // an expert: the minimum over the rounds (the primary number: the desktop shares the card) and the median
+    const double per = 1000.0 / E;
+    auto mn = [](const std::vector<float>& v) { return (double) *std::min_element(v.begin(), v.end()); };
+    const double g = mn(tg) * per, gm = median(tg) * per;
+    double u[NA], um[NA];
+    for (int k = 0; k < NA; ++k) { u[k] = t[k].empty() ? 0.0 : mn(t[k]) * per; um[k] = t[k].empty() ? 0.0 : median(t[k]) * per; }   // (an arm --arms left out: 0)
+
+    const int nsm = std::min(std::max(1, o.sample), (int) rows);
+    std::vector<int> pe((size_t) nsm), pm((size_t) nsm);
+    for (int i = 0; i < nsm; ++i) { pe[(size_t) i] = i % E; pm[(size_t) i] = (i * 37 + 11) % M; }
+    std::vector<float> ref((size_t) nsm * N, 0.0f), out16((size_t) nsm * N, 0.0f), outf((size_t) nsm * N, 0.0f);
+    for (int e = 0; e < E; ++e) {   // the FP16 sequence of every expert that a sampled pair needs
+        int first = -1;
+        for (int i = 0; i < nsm; ++i) if (pe[(size_t) i] == e && first < 0) first = i;
+        if (first < 0) continue;
+        dq_gu(1, e, st);
+        dq_d(1, e, st);
+        kern::iq_dequant_tu106_force(-1);
+        g1(e);
+        g2(e);
+        ck(cudaStreamSynchronize(st), "sync");
+        for (int i = 0; i < nsm; ++i)
+            if (pe[(size_t) i] == e) ck(cudaMemcpy(out16.data() + (size_t) i * N, dm.as<uint8_t>() + (size_t) pm[(size_t) i] * N * 4, (size_t) N * 4, cudaMemcpyDeviceToHost), "fp16 row");
+    }
+    // FUSED (where the card has the kernels for the pair): the layer's E experts x M rows through experts_native, the ring being free
+    for (Dev* d : {&rg[0], &rg[1], &rd[0], &rd[1]}) *d = Dev();
+    std::vector<float> tf;
+    bool fused_run = false;
+    if (routed && !o.no_fused && fused::native_supported(gu_t, d_t)) {
+        std::vector<int32_t> ids((size_t) T * s.K);
+        for (int t = 0; t < T; ++t)
+            for (int k = 0; k < s.K; ++k) ids[(size_t) t * s.K + k] = (t % G) * s.K + k;
+        Dev dmf((size_t) rows * N * 4), x_dev(x.size() * 4);
+        ck(cudaMemcpy(x_dev.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
+        FusedPath<FusedFlash> fu(p, geo, s, T, rows, ids, blob, dmf);
+        auto once_fused = [&] {
+            ck(cudaEventRecord(t0, st), "record");
+            fu.run(x_dev.as<float>(), st);
+            ck(cudaEventRecord(t1, st), "record");
+            ck(cudaEventSynchronize(t1), "sync");
+            float t = 0;
+            ck(cudaEventElapsedTime(&t, t0, t1), "elapsed");
+            return t;
+        };
+        for (int r = 0; r < 4 + o.repeats; ++r) {   // warm-up, then the timed ones
+            const float t1m = once_fused();
+            if (r >= 4) tf.push_back(t1m);
+        }
+        ck(cudaGetLastError(), "fused");
+        std::vector<int32_t> slot((size_t) rows);   // a pair's sorted row, as the grouping wrote it
+        ck(cudaMemcpy(slot.data(), fu.slot().p, slot.size() * 4, cudaMemcpyDeviceToHost), "slot");
+        for (int i = 0; i < nsm; ++i) {
+            const int32_t r = slot[(size_t) token_of(pe[(size_t) i], pm[(size_t) i]) * s.K + (size_t) (pe[(size_t) i] % s.K)];
+            if (r != pe[(size_t) i] * M + pm[(size_t) i]) std::printf("   (pair %d: the grouping put it at row %d, not %d)\n", i, (int) r, pe[(size_t) i] * M + pm[(size_t) i]);
+            ck(cudaMemcpy(outf.data() + (size_t) i * N, dmf.as<uint8_t>() + (size_t) r * N * 4, (size_t) N * 4, cudaMemcpyDeviceToHost), "fused row");
+        }
+        fused_run = true;
+    }
+    for (cudaEvent_t x : ev) cudaEventDestroy(x);
+    if (!o.no_ref) {
+        std::vector<std::thread> th;
+        const int nth = std::max(1, std::min(6, (int) std::thread::hardware_concurrency() / 2));   // (a card a live engine shares: its CPUs stay alone)
+        for (int w = 0; w < nth; ++w)
+            th.emplace_back([&, w] {
+                std::vector<float> g, dn, h((size_t) FF);
+                for (int i = w; i < nsm; i += nth) {
+                    const int e = pe[(size_t) i];
+                    std::vector<uint8_t> b = real ? real->blob[(size_t) e] : base;
+                    if (!real) b[strata::bench_blob::perturb_offset(gu_lay, e)] ^= (uint8_t) e;
+                    dequant(p, geo, s, b, g, dn);
+                    const float* xr = x.data() + (size_t) token_of(e, pm[(size_t) i]) * N;
+                    for (int f = 0; f < FF; ++f) {
+                        double gt = 0, up = 0;
+                        const float *wg = g.data() + (size_t) f * N, *wu = g.data() + (size_t) (FF + f) * N;
+                        for (int k = 0; k < N; ++k) { gt += (double) wg[k] * xr[k]; up += (double) wu[k] * xr[k]; }
+                        h[(size_t) f] = (float) (gt / (1.0 + std::exp(-gt)) * up);
+                    }
+                    for (int oo = 0; oo < N; ++oo) {
+                        double a = 0;
+                        const float* wd = dn.data() + (size_t) oo * FF;
+                        for (int f = 0; f < FF; ++f) a += (double) wd[f] * h[(size_t) f];
+                        ref[(size_t) i * N + oo] = (float) a;
+                    }
+                }
+            });
+        for (auto& t : th) t.join();
+    }
+    const Err e16 = o.no_ref ? Err{} : compare(out16, ref, (size_t) nsm, N);
+    const Err efu = (o.no_ref || !fused_run) ? Err{} : compare(outf, ref, (size_t) nsm, N);
+    const Err efb = (o.no_ref || !fused_run) ? Err{} : compare(outf, out16, (size_t) nsm, N);
+    const double fus = tf.empty() ? 0.0 : mn(tf) * per, fusm = tf.empty() ? 0.0 : median(tf) * per;
+
+    std::printf("   an expert at %d rows (min over the rounds; the median in brackets): GEMMs + SwiGLU %.1f [%.1f] us; the sequence old %.1f [%.1f], new %.1f [%.1f], "
+                "new + the down matrix's dequantize under the gate/up GEMM (the engine's path) %.1f [%.1f], new + the next expert's whole dequantize under the GEMMs %.1f [%.1f], "
+                "new + the next expert's gate/up under the down GEMM and its down under the next gate/up GEMM %.1f [%.1f]; the %d outputs are %s\n",
+                M, g, gm, u[0], um[0], u[1], um[1], u[2], um[2], u[3], um[3], u[4], um[4], NA, same ? "identical" : "DIFFERENT");
+    if (!o.no_ref)
+        std::printf("   %d sampled pairs against the CPU FP32 reference: the FP16 sequence err rms %.2e, worst row %.2e; the fused int8 kernels (%s) err rms %.2e, worst row %.2e, "
+                    "against the FP16 sequence %.2e / %.2e; the fused layer takes %.1f us an expert\n",
+                    nsm, e16.rms, e16.worst, fused_run ? "run" : "not on this card for this pair", efu.rms, efu.worst, efb.rms, efb.worst, fus);
+    std::string pn = p.name;
+    for (char& c : pn) if (c == ' ') c = '_';
+    std::string cn = card.name;
+    for (char& c : cn) if (c == ' ') c = '_';
+    std::printf("RESULT seq=1 pair=%s rows=%d experts=%d top=%d dq_old_us=%.1f dq_new_us=%.1f dq_gu_old_us=%.1f dq_gu_new_us=%.1f dq_down_old_us=%.1f dq_down_new_us=%.1f "
+                "dq_c1_us=%.1f dq_c2_us=%.1f dq_bitwise=%d dq_old_med_us=%.1f dq_new_med_us=%.1f gemm_us=%.1f gemm_med_us=%.1f "
+                "seq_old_us=%.1f seq_new_us=%.1f seq_ovl_us=%.1f seq_pipe_us=%.1f seq_split_us=%.1f seq_same=%d "
+                "seq_old_med_us=%.1f seq_new_med_us=%.1f seq_ovl_med_us=%.1f fused_us=%.1f fused_med_us=%.1f fused_run=%d real_layer=%d "
+                "err_fp16=%.2e/%.2e err_fused=%.2e/%.2e fused_vs_fp16=%.2e/%.2e repeats=%d vram_mib=%.0f card=%s arch=%s\n",
+                pn.c_str(), M, E, s.K, dq.old_us, dq.new_us, dq.old_gu_us, dq.new_gu_us, dq.old_down_us, dq.new_down_us,
+                dq.c1_us, dq.c2_us, dq.same ? 1 : 0, dq.old_us_med, dq.new_us_med, g, gm,
+                u[0], u[1], u[2], u[3], u[4], same ? 1 : 0,
+                um[0], um[1], um[2], fus, fusm, fused_run ? 1 : 0, real ? real->layer : -1,
+                e16.rms, e16.worst, efu.rms, efu.worst, efb.rms, efb.worst, o.repeats, [&] {
+                    size_t fr = 0, to = 0;
+                    cudaMemGetInfo(&fr, &to);
+                    return (double) (free_at_start - std::min(free_at_start, fr)) / (1024.0 * 1024.0); }(), cn.c_str(), card.arch.c_str());
+    std::fflush(stdout);
+}
+#endif
 
 void run_cell(const Pair& p, const Shape& s, int T, const Opts& o, const Card& card, pf::Gemm& gemm, cudaStream_t st, bool fp16_shape_ok, bool fewrows_dflt, const RealLayer* real = nullptr) {
     const Geo geo(p, s);
@@ -813,6 +1266,23 @@ void run_cell(const Pair& p, const Shape& s, int T, const Opts& o, const Card& c
     size_t free1 = 0;
     cudaMemGetInfo(&free1, &tot);
     const double vram_mib = (double) (free0 - std::min(free0, free1)) / (1024.0 * 1024.0);
+
+#if !defined(FB_HIP)
+    DqOut dq;   // cc 7.5 with the FP16 path here: the dequantize alone, the one-warp kernels against Turing's
+    if (fp && card.major == 7 && card.minor == 5 && !real) dq = run_dq(p, geo, s, blob, o, st);
+    if (dq.run) {
+        std::printf("   dequantize an expert (%u + %u values): gate/up + down old %.1f us, Turing %.1f us (gate/up %.1f -> %.1f, down %.1f -> %.1f); the bytes are %s\n",
+                    (unsigned) (FF2 * N), (unsigned) (N * FF), dq.old_us, dq.new_us, dq.old_gu_us, dq.new_gu_us, dq.old_us - dq.old_gu_us, dq.new_us - dq.new_gu_us,
+                    dq.same ? "identical" : "DIFFERENT");
+        if (!dq.same) { std::fflush(stdout); throw std::runtime_error("Turing's dequantize differs from the one-warp kernels"); }
+        // the FP16 path on the one-warp kernels: what STRATA_TU106_PF_DQ=0 runs
+        paths.push_back({"FP16o", [&] {
+                            kern::iq_dequant_tu106_force(0);
+                            fp->run(false, x_dev.as<float>(), x16_dev.as<uint16_t>(), src_dev.as<int32_t>(), st);
+                            kern::iq_dequant_tu106_force(-1);
+                        }, pair_rows, {}, {}, {}, 0});
+    }
+#endif
 
     if (real) std::printf("== REAL layer %d (the engine's own rows and routing, the layer's own experts)\n", real->layer);
     std::printf("== %s  shape %s (%dx%d, %d experts, top %d)  T=%d  rows %lld (per expert avg %.1f max %d; experts with <= %d rows: %d)  weights %.1f MiB/expert\n",
@@ -985,13 +1455,24 @@ void run_cell(const Pair& p, const Shape& s, int T, const Opts& o, const Card& c
     for (const PathRow& pr : paths) bad += pr.out.nonfinite_rows;
     std::string pn = p.name;
     for (char& c : pn) if (c == ' ') c = '_';
+    char dqk[256] = "";
+#if !defined(FB_HIP)
+    {   // the one-warp-kernel FP16 path and the dequantize alone
+        const PathRow* qo = find("FP16o");
+        if (dq.run && qo)
+            std::snprintf(dqk, sizeof dqk, " fp16o_ms=%.3f hash_fp16o=%016llx err_fp16o=%.3e/%.3e dq_old_us=%.1f dq_new_us=%.1f dq_gu_old_us=%.1f dq_gu_new_us=%.1f "
+                            "dq_down_old_us=%.1f dq_down_new_us=%.1f dq_bitwise=%d",
+                            median(qo->t), (unsigned long long) qo->out.hash, qo->err.rms, qo->err.worst, dq.old_us, dq.new_us, dq.old_gu_us, dq.new_gu_us,
+                            dq.old_us - dq.old_gu_us, dq.new_us - dq.new_gu_us, dq.same ? 1 : 0);
+    }
+#endif
     std::printf("RESULT shape=%s pair=%s tokens=%d experts=%d top=%d few_row_experts=%d fewrows_default_here=%d mmq_ms=%s fp16_ms=%s fp16fr_ms=%s grp_ms=%s fused_ms=%s "
                 "mmq_over_fp16=%s mmq_over_fp16fr=%s mmq_over_grp=%s mmq_over_fused=%s fp16_over_fused=%s spread_mmq=%s spread_fp16=%s spread_fused=%s repeats=%d "
                 "err_mmq=%s err_fp16=%s err_fp16fr=%s err_grp=%s err_fused=%s hash_mmq=%s hash_fp16=%s hash_fp16fr=%s hash_grp=%s hash_fused=%s nonfinite_rows=%lld "
-                "i8_ms=%s mmq_over_i8=%s err_i8=%s hash_i8=%s spread_i8=%s vram_mib=%.0f card=%s arch=%s skew=%.2f\n",
+                "i8_ms=%s mmq_over_i8=%s err_i8=%s hash_i8=%s spread_i8=%s vram_mib=%.0f card=%s arch=%s skew=%.2f%s\n",
                 s.name.c_str(), pn.c_str(), T, E, K, few, fewrows_dflt ? 1 : 0, m_mmq, m_fp, m_fr, m_grp, m_fu, r_fp, r_fr, r_grp, r_fu, r_fu_fp, sp_mmq, sp_fp, sp_fu,
                 repeats, e_mmq, e_fp, e_fr, e_grp, e_fu, h_mmq, h_fp, h_fr, h_grp, h_fu, bad, m_i8, r_i8, e_i8, h_i8, sp_i8, vram_mib, [&] {
-                    static std::string cn; cn = card.name; for (char& c : cn) if (c == ' ') c = '_'; return cn.c_str(); }(), card.arch.c_str(), o.skew);
+                    static std::string cn; cn = card.name; for (char& c : cn) if (c == ' ') c = '_'; return cn.c_str(); }(), card.arch.c_str(), o.skew, dqk);
     std::fflush(stdout);
 }
 #if defined(FB_HIP)
@@ -1190,6 +1671,30 @@ std::vector<PackRow> read_pack(const std::string& path) {
     return v;
 }
 
+// a layer's experts `need` (one flag an expert of the shape) from the GGUF, at the pack row's offsets: [gate rows | up rows | down rows], raw GGUF blocks
+RealLayer load_experts(const Opts& o, const PackRow& pr, const Pair& p, const Shape& s, const std::vector<char>& need) {
+    RealLayer rl;
+    rl.layer = pr.layer;
+    const Geo geo(p, s);
+    const size_t gate_per_e = geo.up_off, down_per_e = geo.bytes - geo.down_off;
+    std::ifstream g(o.real_gguf, std::ios::binary);
+    if (!g) throw std::runtime_error("--real-gguf: cannot open " + o.real_gguf);
+    rl.blob.assign((size_t) s.E, std::vector<uint8_t>());
+    for (int e = 0; e < s.E; ++e) {
+        if (!need[(size_t) e]) continue;
+        std::vector<uint8_t>& b = rl.blob[(size_t) e];
+        b.resize(geo.bytes);
+        const unsigned long long at[3] = {pr.gate_off + (unsigned long long) e * gate_per_e, pr.up_off + (unsigned long long) e * gate_per_e, pr.down_off + (unsigned long long) e * down_per_e};
+        const size_t dst[3] = {0, geo.up_off, geo.down_off}, len[3] = {gate_per_e, gate_per_e, down_per_e};
+        for (int k = 0; k < 3; ++k) {
+            g.seekg((std::streamoff) at[k]);
+            g.read((char*) b.data() + dst[k], (std::streamsize) len[k]);
+            if (!g) throw std::runtime_error("--real-gguf: short read of layer " + std::to_string(pr.layer) + " expert " + std::to_string(e));
+        }
+    }
+    return rl;
+}
+
 // the dump of STRATA_DUMP_MOE_INPUT (one file per layer: {T, N, K} int64, T x N floats, T x K expert ids) and the layer's experts (the ones some row routes to) from the GGUF
 RealLayer load_real(const Opts& o, const PackRow& pr, const Pair& p, const Shape& s) {
     RealLayer rl;
@@ -1206,28 +1711,13 @@ RealLayer load_real(const Opts& o, const PackRow& pr, const Pair& p, const Shape
     f.read((char*) rl.x.data(), (std::streamsize) (rl.x.size() * 4));
     f.read((char*) rl.ids.data(), (std::streamsize) (rl.ids.size() * 4));
     if (!f) throw std::runtime_error("dump " + dump + ": short");
-    const Geo geo(p, s);
-    const size_t gate_per_e = geo.up_off, down_per_e = geo.bytes - geo.down_off;
     std::vector<char> need((size_t) s.E, 0);
     for (int32_t e : rl.ids) {
         if (e < 0 || e >= s.E) throw std::runtime_error("dump " + dump + ": expert id " + std::to_string(e));
         need[(size_t) e] = 1;
     }
-    std::ifstream g(o.real_gguf, std::ios::binary);
-    if (!g) throw std::runtime_error("--real-gguf: cannot open " + o.real_gguf);
-    rl.blob.assign((size_t) s.E, std::vector<uint8_t>());
-    for (int e = 0; e < s.E; ++e) {
-        if (!need[(size_t) e]) continue;
-        std::vector<uint8_t>& b = rl.blob[(size_t) e];
-        b.resize(geo.bytes);
-        const unsigned long long at[3] = {pr.gate_off + (unsigned long long) e * gate_per_e, pr.up_off + (unsigned long long) e * gate_per_e, pr.down_off + (unsigned long long) e * down_per_e};
-        const size_t dst[3] = {0, geo.up_off, geo.down_off}, len[3] = {gate_per_e, gate_per_e, down_per_e};
-        for (int k = 0; k < 3; ++k) {
-            g.seekg((std::streamoff) at[k]);
-            g.read((char*) b.data() + dst[k], (std::streamsize) len[k]);
-            if (!g) throw std::runtime_error("--real-gguf: short read of layer " + std::to_string(pr.layer) + " expert " + std::to_string(e));
-        }
-    }
+    RealLayer ex = load_experts(o, pr, p, s, need);
+    rl.blob.swap(ex.blob);
     return rl;
 }
 
@@ -1267,6 +1757,10 @@ int main(int argc, char** argv) {
             else if (!std::strcmp(a, "--no-fused")) o.no_fused = true;
             else if (!std::strcmp(a, "--no-fp16")) o.no_fp16 = true;
             else if (!std::strcmp(a, "--no-ref")) o.no_ref = true;
+            else if (!std::strcmp(a, "--probe")) o.probe = true;
+            else if (!std::strcmp(a, "--seq")) o.seq_rows = 128;
+            else if (std::string vs = arg_after(a, "--seq="); !vs.empty()) o.seq_rows = std::max(1, std::atoi(vs.c_str()));
+            else if (std::string va = arg_after(a, "--arms="); !va.empty()) o.seq_arms = parse_ints(va);
             else if (!std::strcmp(a, "--quick")) o.quick = true;
             else if (!std::strcmp(a, "--dense")) o.dense = true;
             else if (std::string vr = arg_after(a, "--real="); !vr.empty()) o.real_dir = vr;
@@ -1286,6 +1780,9 @@ int main(int argc, char** argv) {
         if (o.experts > 0) o.shape.E = std::max(o.experts, o.shape.K);
         if (o.quick) { o.tokens = {512}; o.repeats = 3; o.warm_ms = 100.0f; o.sample = 8; if (o.only.empty()) o.only.push_back("IQ3_XXS / IQ4_NL"); }
         const std::vector<Pair>& pairs = all_pairs();
+        if (o.seq_rows > 0 && o.only.empty())   // --seq alone: the GSQ-RCO IQ pack's layer pairs
+            for (const Pair& q : pairs)
+                if (gsq_pack_pair((int) q.gu, (int) q.d)) o.only.push_back(q.name);
         if (o.list) {
             for (const Pair& p : pairs) std::printf("%s\n", p.name);
             return 0;
@@ -1298,6 +1795,7 @@ int main(int argc, char** argv) {
         defenv("STRATA_PF_FUSED_Q8GU", "1");
         defenv("STRATA_PF_FUSED_Q6K", "1");
         defenv("STRATA_MMQ_KQ", "1");
+        defenv("STRATA_PF_FUSED_SM75", "1");   // (a build without MMQ sets it before main: own_only_switches.hpp; without it a Turing card sets no native instance up)
 
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no GPU device: skipped\n"); return 77; }
@@ -1330,14 +1828,32 @@ int main(int argc, char** argv) {
         std::printf("  few-row experts (<= %d rows) on the quantized kernels by default here: %s (STRATA_PF_FEWROWS=%s); routing %s; repeats %d after %.0f ms warm-up\n", pf::kFewRows,
                     fewrows_dflt ? "yes" : "no", few_env ? few_env : "unset", o.skew > 0 ? "Zipf" : "uniform", o.repeats, (double) o.warm_ms);
 
+        {   // the context (and what is left of the card once it exists): --probe prints the steps and stops
+            auto mib = [] { size_t fr = 0, to = 0; const cudaError_t e = cudaMemGetInfo(&fr, &to); return std::string(e == cudaSuccess ? "" : std::string(cudaGetErrorString(e)) + " ") + std::to_string((double) fr / 1048576.0).substr(0, 5) + " MiB free of " + std::to_string((double) to / 1048576.0).substr(0, 5); };
+            std::printf("  before the context: %s MiB\n", mib().c_str());
+            const cudaError_t ce = cudaFree(0);
+            std::printf("  CUDA context: %s; %s MiB\n", ce == cudaSuccess ? "made" : cudaGetErrorString(ce), mib().c_str());
+            cudaStream_t ps = nullptr;
+            const cudaError_t se = cudaStreamCreateWithFlags(&ps, cudaStreamNonBlocking);
+            std::printf("  a stream: %s; %s MiB\n", se == cudaSuccess ? "made" : cudaGetErrorString(se), mib().c_str());
+            void* pm = nullptr;
+            const cudaError_t me = cudaMalloc(&pm, 1u << 20);
+            std::printf("  1 MiB: %s; %s MiB\n", me == cudaSuccess ? "made" : cudaGetErrorString(me), mib().c_str());
+            if (o.probe) return ce == cudaSuccess ? 0 : 76;
+            if (ce != cudaSuccess) throw std::runtime_error(std::string("a CUDA context needs more free memory than the card has: ") + cudaGetErrorString(ce));
+            cudaGetLastError();
+        }
         cudaStream_t st = nullptr;
         ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream");
         // the engine's Gemm, set up as Prefill::init sets it (prefill.cpp: init_external with the 32 MiB scratch and workspace, f16 I/O where the card wants it)
+        // --seq: only Gemm::f16 runs (the dequantize + GEMM sequence of one expert), which reads neither the scratch nor a big workspace: the engine's 64 + 32 MiB
+        // would not fit a card a live engine shares
+        const bool small = o.seq_rows > 0;
         pf::Gemm gemm;
-        Dev gscratch((size_t) GEMM_SCRATCH * 2), gws(GEMM_WS);
+        Dev gscratch((size_t) (small ? (1u << 16) : GEMM_SCRATCH * 2)), gws(small ? (4u << 20) : GEMM_WS);
         {
             std::string err;
-            if (!gemm.init_external(st, gscratch.as<uint16_t>(), GEMM_SCRATCH, gws.p, GEMM_WS, err)) throw std::runtime_error("Gemm::init_external: " + err);
+            if (!gemm.init_external(st, gscratch.as<uint16_t>(), small ? (1 << 15) : GEMM_SCRATCH, gws.p, gws.n, err)) throw std::runtime_error("Gemm::init_external: " + err);
             const bool f16io = pf::prompt_f16();
             gemm.set_f16_io(f16io);
             pf::set_act_f16(f16io);
@@ -1416,6 +1932,46 @@ int main(int argc, char** argv) {
             if (take) sel.push_back(pairs[i]);
         }
         if (sel.empty()) throw std::runtime_error("no pair matches --only (see --list)");
+#if !defined(FB_HIP)
+        if (small) {   // --seq: the per-expert sequence of every selected pair (cc 7.5: against the one-warp kernels), no whole-layer cell
+            Shape sq = s0;
+            if (o.experts <= 0) sq.E = std::max(sq.K, 8);   // few experts: their blobs are most of what this mode allocates
+            if (!o.tokens_set) o.tokens = {o.seq_rows};
+            // --real-pack / --real-gguf without --real: each selected pair once per layer of the pack that has it (all of them, or --real-layers), its experts 0 .. E - 1
+            const bool real = !o.real_pack.empty() && !o.real_gguf.empty();
+            if (real && (o.experts <= 0 || o.experts > s0.E)) throw std::runtime_error("--seq --real-pack: --experts=E, 1 .. " + std::to_string(s0.E));
+            std::vector<PackRow> pack;
+            if (real) {
+                for (const PackRow& pr : read_pack(o.real_pack)) {
+                    if (o.real_layers.empty() || std::find(o.real_layers.begin(), o.real_layers.end(), pr.layer) != o.real_layers.end()) pack.push_back(pr);
+                }
+            }
+            std::vector<char> need((size_t) s0.E, 0);
+            for (int e = 0; real && e < sq.E; ++e) need[(size_t) e] = 1;
+            for (const Pair& p : sel) {
+                int cells = 0;
+                try {
+                    for (const PackRow& pr : pack) {   // (none: the pair's cells on the made blobs, below)
+                        if ((int) p.gu != pr.gu || (int) p.d != pr.d) continue;
+                        const RealLayer rl = load_experts(o, pr, p, s0, need);
+                        for (int M : o.tokens) run_seq_cell(p, sq, M, o, card, gemm, st, &rl);
+                        ++cells;
+                        std::fflush(stdout);
+                    }
+                    if (cells == 0 && !real)
+                        for (int M : o.tokens) run_seq_cell(p, sq, M, o, card, gemm, st);
+                    if (real && cells == 0) std::printf("== %s: no layer of the pack has this pair: skipped\n", p.name);
+                } catch (const std::exception& e) {
+                    cudaGetLastError();
+                    std::printf("== %s: SKIPPED (%s)\n", p.name, e.what());
+                    if (std::strstr(e.what(), "out of memory") == nullptr) throw;
+                }
+                std::fflush(stdout);
+            }
+            ck(cudaStreamDestroy(st), "destroy");
+            return 0;
+        }
+#endif
         int cells = 0, skipped = 0;
         for (const Pair& p : sel) {
             if (!fits_blocks(p.gu, s0.N) || !fits_blocks(p.d, s0.FF) || !fits_blocks(p.gu, s0.N)) {

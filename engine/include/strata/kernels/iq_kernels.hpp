@@ -39,6 +39,12 @@ void iq_embed_rows(int ggml_type, const void* table, size_t row_bytes, const int
 /// the up weights would sit near 1e-8, deep in FP16's subnormals).
 void iq_dequant_gu_f16(int ggml_type, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst,
                        void* stream, const float* tail = nullptr);
+/// Benches only: the two calls above on Turing's dequantize (1), on the one-warp-per-super-block kernels (0), or as
+/// STRATA_TU106_PF / STRATA_TU106_PF_DQ say (-1, the default).  The Turing kernels write the same bytes.
+void iq_dequant_tu106_force(int v);
+/// Benches only: the dequantize launched on `stream` takes `ctas` blocks a multiprocessor (1..4) instead of 4.  ctas <= 0 or no stream:
+/// 4 everywhere again.
+void iq_dequant_tu106_side_stream(void* stream, int ctas);
 
 /// The layout of one native expert blob: [gate rows | up rows | down rows], raw GGUF blocks.
 struct NativeExpertLayout {
@@ -166,6 +172,8 @@ bool native_expert_nib_variant_attr(int v, int gu_type, int* regs, int* local_by
 /// The bench only: the AMD kernel layout (STRATA_EXP_MODE values; -1 = the environment's) and the phase
 /// (0 all, 1 gate/up + SwiGLU + quantize, 2 down, 3 gate/up only).
 void native_expert_set_mode(int mode, int phase);
+/// The bench only: STRATA_TU106_EXP, the TU106 default of native_expert_grouped (-1 = the switch, 0 = off, 1 = on where it applies).
+void native_expert_set_tu106(int v);
 
 /// APR (prism.hadamard): y = H_block (signs * x) per block of `block` values of each of `rows` rows of `width`
 /// (x == y allowed).  `signs`: a device vector of `width` signs, or nullptr (identity).  The same floats as the CPU's

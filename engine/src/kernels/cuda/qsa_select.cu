@@ -3,6 +3,9 @@
 #include "strata/core/sm75_series.hpp"
 #include <cuda_runtime.h>
 #include "strata/core/nv8211.hpp"
+#if !defined(__HIPCC__)
+#include "strata/core/tu106_qsa.hpp"
+#endif
 #include "strata/core/geometry.hpp"
 #include "strata/core/halo_env.hpp"
 #include <cstdlib>
@@ -3736,12 +3739,11 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups& groups, const float* q_i
 // butterfly's, operand for operand (float addition commutes): the same bits, with V - 1 shuffles plus the plain
 // butterfly's remaining stages instead of 5 V.  Lane l ends with value (l >> (5 - log2 V)); the query's 4 heads are
 // then gathered by its head-0 lane and summed in block_scores_multi_kernel's order.  STRATA_SCORES_HALVE=0: the old kernel.
-template <int V>
-__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_halve_kernel(const float* __restrict__ pooled,
-                                                                              const float* __restrict__ dead,
-                                                                              const float* __restrict__ q_idx,
-                                                                              const int32_t* __restrict__ steps, int nq,
-                                                                              int64_t max_blocks, float* __restrict__ out) {
+template <int V, int UNR = 1>
+__global__ void __launch_bounds__(SCORE_WARPS * 32, UNR > 1 ? (V <= 8 ? 4 : 2) : 1)
+block_scores_halve_kernel(const float* __restrict__ pooled, const float* __restrict__ dead,
+                          const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int nq,
+                          int64_t max_blocks, float* __restrict__ out) {
     constexpr int NQ = V / IDX_HEADS;              // query slots (nq <= NQ)
     constexpr int LV = V == 4 ? 2 : V == 8 ? 3 : V == 16 ? 4 : 5, SH = 5 - LV;
     static_assert(V == 4 || V == 8 || V == 16 || V == 32, "V");
@@ -3772,8 +3774,8 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_halve_kernel(co
     int s_nbid_r[NQ];                               // n_bid < 2^31
 #pragma unroll
     for (int qi = 0; qi < NQ; ++qi) s_nbid_r[qi] = (int) s_nbid[qi];
-    for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
-        const float4 kp = *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
+    const int64_t lim = (top + 1 < max_blocks) ? (top + 1) : max_blocks;
+    auto do_block = [&](int64_t b, float4 kp) {
         float v[V];
 #pragma unroll
         for (int qi = 0; qi < NQ; ++qi) {
@@ -3821,6 +3823,21 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_halve_kernel(co
             if (b == s_nbid_r[qi & (NQ - 1)] && s_nkv[qi] % R != 0) score += 1e9f;
             out[qi * max_blocks + b] = score;
         }
+    };
+    int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5);
+    if constexpr (UNR > 1) {
+        for (; b + (int64_t) (UNR - 1) * wstride < lim; b += (int64_t) UNR * wstride) {
+            float4 kp[UNR];
+#pragma unroll
+            for (int u = 0; u < UNR; ++u)
+                kp[u] = *reinterpret_cast<const float4*>(pooled + (b + (int64_t) u * wstride) * IDX_DIM + lane * 4);
+#pragma unroll
+            for (int u = 0; u < UNR; ++u) do_block(b + (int64_t) u * wstride, kp[u]);
+        }
+    }
+    for (; b < lim; b += wstride) {
+        const float4 kp = *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
+        do_block(b, kp);
     }
 }
 
@@ -3894,18 +3911,29 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
         if (rows_env && qsa_block_scores_rows(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream)) return;
         if (scores_halve_on()) {   // Turing: block_scores_halve_kernel, the same bits
             const cudaStream_t st = (cudaStream_t) stream;
-            if (nq <= 1) block_scores_halve_kernel<4><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
-            else if (nq <= 2) block_scores_halve_kernel<8><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
-            else if (nq <= 4) block_scores_halve_kernel<16><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
-            else {   // 5-8 queries: two calls of up to 4 (the register form; each query's scores are its own)
-                block_scores_halve_kernel<16><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, 4, max_blocks, scores);
-                const int rest = (int) nq - 4;
-                const float* q2 = q_idx + 4 * IDX_HEADS * IDX_DIM;
-                const int32_t* st2 = steps + 4 * kStepCount;
-                float* sc2 = scores + 4 * max_blocks;
-                if (rest <= 1) block_scores_halve_kernel<4><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q2, st2, rest, max_blocks, sc2);
-                else if (rest <= 2) block_scores_halve_kernel<8><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q2, st2, rest, max_blocks, sc2);
-                else block_scores_halve_kernel<16><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q2, st2, rest, max_blocks, sc2);
+#if !defined(__HIPCC__)
+            static const bool tu_sc = strata::tu106_qsa_env("STRATA_TU106_QSA_SCORES");
+            const bool use_tu = strata::tu106_qsa_part_on(tu_sc);
+#else
+            const bool use_tu = false;
+#endif
+            auto launch_chunk = [&](const float* qi, const int32_t* sti, int n, float* sci) {
+                if (use_tu) {
+                    // TU106 (36 SMs): 1-wave grid (144 at 4 CTA/SM, 72 at 2 CTA/SM) + unrolled pooled loads
+                    if (n <= 1) block_scores_halve_kernel<4, 1><<<144, SCORE_WARPS * 32, 0, st>>>(pooled, dead, qi, sti, n, max_blocks, sci);
+                    else if (n <= 2) block_scores_halve_kernel<8, 2><<<144, SCORE_WARPS * 32, 0, st>>>(pooled, dead, qi, sti, n, max_blocks, sci);
+                    else block_scores_halve_kernel<16, 3><<<72, SCORE_WARPS * 32, 0, st>>>(pooled, dead, qi, sti, n, max_blocks, sci);
+                } else {
+                    if (n <= 1) block_scores_halve_kernel<4><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, qi, sti, n, max_blocks, sci);
+                    else if (n <= 2) block_scores_halve_kernel<8><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, qi, sti, n, max_blocks, sci);
+                    else block_scores_halve_kernel<16><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, qi, sti, n, max_blocks, sci);
+                }
+            };
+            if (nq <= 4) {
+                launch_chunk(q_idx, steps, (int) nq, scores);
+            } else {   // 5-8 queries: two calls of up to 4 (the register form; each query's scores are its own)
+                launch_chunk(q_idx, steps, 4, scores);
+                launch_chunk(q_idx + 4 * IDX_HEADS * IDX_DIM, steps + 4 * kStepCount, (int) nq - 4, scores + 4 * max_blocks);
             }
             const cudaError_t e = cudaGetLastError();
             if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores halve: %s\n", cudaGetErrorString(e)); std::exit(1); }
@@ -4659,7 +4687,264 @@ bool qsa_block_topk_split(const float* scores, const int32_t* steps, int64_t nq,
     topk_split_emit_kernel<<<grid, SP_T, 0, s>>>(scores, steps, max_blocks, cap, ids);
     return true;
 }
+
+// ---- TU106 (RTX 2070; STRATA_TU106_QSA / STRATA_TU106_QSA_TOPK, core/tu106_qsa.hpp): the split top-k as ONE cooperative launch,
+// the same ids.  The memset and the six kernels were seven launch gaps in every replay of a decode window's graph, once per QSA
+// layer; here the query's chunk CTAs are resident together and meet at a barrier after each radix pass.  Each CTA reads its
+// 2,048 scores once, into registers laid out as the emit reads them (warp w, row j: blocks 256 w + 32 j + lane), and carries
+// the prefix and `above` the split kernels passed through g_sp_state: a pass's digit is a function of that pass's complete
+// histogram alone, so every CTA finds block_topk_kernel's.  The per-chunk counts and the emit are topk_split_count_kernel's and
+// topk_split_emit_kernel's on the register keys.  A call of more than TU_CTAS chunks x queries stays on the split kernels, as
+// does one whose CTAs the card cannot hold at once (the barrier needs every CTA of a query resident).
+constexpr int TU_BARS = 5;                           // a call's barriers: the four radix passes, the counts
+constexpr int TU_ROWS = SP_CH / 32 / SP_W;           // rows of 32 blocks per warp (topk_split_emit_kernel's `per`)
+__device__ int g_tu_hist[4][SP_MAXQ][256];           // [pass][query][digit]: reduced histogram (zeroed before next call)
+__device__ unsigned long long g_tu_arrive[SP_MAXQ];  // a query's barrier arrivals over its calls (the target counts them)
+__device__ unsigned long long g_tu_base[SP_MAXQ];    // a query's arrivals when its last call ended: its next call's targets count
+                                                 // from here (calls of other active_nch have other barrier counts)
+
+__device__ __forceinline__ int tu_ld_rel(const int* p) {
+    int v;
+    asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ void tu_st_rel(int* p, int v) {
+    asm volatile("st.relaxed.gpu.global.s32 [%0], %1;" ::"l"(p), "r"(v));
+}
+
+// PTX 6.0+ release-acquire barrier: only thread 0 executes GPU-scope release/acquire (avoiding 256-thread __threadfence
+// and atomicAdd(..., 0) spin contention); active chunks synchronize per query.
+__device__ __forceinline__ void tu_bar(unsigned long long* arrive, unsigned long long target) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned long long prev;
+        asm volatile("atom.release.gpu.global.add.u64 %0, [%1], 1;" : "=l"(prev) : "l"(arrive) : "memory");
+        unsigned long long cur = prev + 1;
+        while (cur < target) {
+            asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(cur) : "l"(arrive) : "memory");
+        }
+        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    }
+    __syncthreads();
+}
+
+__global__ void __launch_bounds__(SP_T, 4) topk_tu_kernel(const float* __restrict__ scores,
+                                                          const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                          int64_t cap, int32_t* __restrict__ ids, int nch) {
+    static_assert(SP_CH / 32 / SP_W == SP_CH / SP_T, "topk_tu_kernel: a thread's blocks");
+    __shared__ int hist[SP_W][256], s_h[256], s_buf[256], s_r[2][SP_W], s_gt[SP_W], s_eq[SP_W], s_sel0, s_eqb0;
+    const int q = blockIdx.y, c = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int32_t* st = steps + (int64_t) q * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    const int64_t nb = n_bid + 1, b0 = (int64_t) c * SP_CH;
+    if (n_kv <= width) {                     // everything is selected: the identity, ascending (topk_split_emit_kernel)
+        const int64_t c0 = b0 * R, c1 = (b0 + SP_CH) * R < n_kv ? (b0 + SP_CH) * R : n_kv;
+        for (int64_t j = c0 + t; j < c1; j += SP_T) ids[(int64_t) q * cap + j] = (int32_t) j;
+        return;                              // no barrier, no counted call
+    }
+    int active_nch = (int) ((nb + SP_CH - 1) / SP_CH);
+    if (active_nch > nch) active_nch = nch;
+    if (active_nch <= 0 || c >= active_nch) return;   // empty chunk past n_bid: never joins barriers or reads scores
+    const unsigned long long base = g_tu_base[q];
+    uint32_t key[TU_ROWS];
+    int wt[TU_ROWS];
+    {
+        const float* sc = scores + (int64_t) q * max_blocks;
+#pragma unroll
+        for (int j = 0; j < TU_ROWS; ++j) {
+            const int64_t b = b0 + warp * 32 * TU_ROWS + j * 32 + lane;
+            wt[j] = b >= nb ? 0 : (b < n_bid ? R : (int) (n_kv - n_bid * R));
+            key[j] = wt[j] ? order_key(sc[b]) : 0u;
+        }
+    }
+    uint32_t prefix = 0;
+    int above = 0;
+#pragma unroll 1
+    for (int P = 0; P < 4; ++P) {
+        const int shift = 24 - 8 * P;
+        const uint32_t hi_mask = P == 0 ? 0u : (0xffffffffu << (shift + 8));
+        for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < TU_ROWS; ++j)
+            if (wt[j] && (key[j] & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(key[j] >> shift) & 255], wt[j]);
+        __syncthreads();
+        int s = 0;
+#pragma unroll
+        for (int w2 = 0; w2 < SP_W; ++w2) s += hist[w2][t];
+        if (active_nch == 1) {
+            s_h[t] = s;
+        } else {
+            if (s) atomicAdd(&g_tu_hist[P][q][t], s);
+            tu_bar(&g_tu_arrive[q], base + (unsigned long long) (P + 1) * (unsigned long long) active_nch);
+            s_h[t] = tu_ld_rel(&g_tu_hist[P][q][t]);
+            // safe: every active CTA finished reading g_tu_hist[P - 1] before arriving at barrier P
+            if (P > 0 && c == 0) g_tu_hist[P - 1][q][t] = 0;
+        }
+        __syncthreads();
+        int d, ab2;
+        sp_digit(s_h, (int) width, above, d, ab2, s_buf);
+        prefix |= (uint32_t) d << shift;
+        above = ab2;
+    }
+    const uint32_t thr = prefix;
+    const int eq_budget = (int) width - above;
+    // the count: topk_split_count_kernel's gt / eq, per warp over the rows the emit gives it
+    int gt = 0, eq = 0;
+#pragma unroll
+    for (int j = 0; j < TU_ROWS; ++j) {
+        if (!wt[j]) continue;
+        if (key[j] > thr) gt += wt[j];
+        else if (key[j] == thr) eq += wt[j];
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        gt += __shfl_xor_sync(0xffffffffu, gt, o);
+        eq += __shfl_xor_sync(0xffffffffu, eq, o);
+    }
+    if (lane == 0) { s_r[0][warp] = gt; s_r[1][warp] = eq; }
+    __syncthreads();
+    if (active_nch > 1) {
+        if (t == 0) {
+            int g2 = 0, e2 = 0;
+            for (int w2 = 0; w2 < SP_W; ++w2) { g2 += s_r[0][w2]; e2 += s_r[1][w2]; }
+            tu_st_rel(&g_sp_cnt[q][c][0], g2);
+            tu_st_rel(&g_sp_cnt[q][c][1], e2);
+        }
+        tu_bar(&g_tu_arrive[q], base + (unsigned long long) TU_BARS * (unsigned long long) active_nch);
+        if (c == 0) g_tu_hist[3][q][t] = 0;   // safe: every CTA finished reading pass 3 before arriving at barrier 4
+    }
+    // the emit: topk_split_emit_kernel's, the keys in registers
+    int32_t* out = ids + (int64_t) q * cap;
+    if (t == 0) {                                          // the cells the chunks before this one select / hold at thr
+        int sel = 0, eqb = 0;
+        for (int cc = 0; cc < c; ++cc) {
+            const int g2 = tu_ld_rel(&g_sp_cnt[q][cc][0]), e2 = tu_ld_rel(&g_sp_cnt[q][cc][1]);
+            const int take = eq_budget - eqb < 0 ? 0 : (eq_budget - eqb > e2 ? e2 : eq_budget - eqb);
+            sel += g2 + take;
+            eqb += e2;
+        }
+        s_sel0 = sel;
+        s_eqb0 = eqb;
+    }
+    const int64_t b1 = b0 + SP_CH < nb ? b0 + SP_CH : nb;
+    const int64_t w0 = b0 + (int64_t) warp * 32 * TU_ROWS, w1 = w0 + 32 * TU_ROWS < b1 ? w0 + 32 * TU_ROWS : b1;
+    if (t == 0) {                                          // each warp's rows start where the ones before end
+        int eb = s_eqb0, sb = s_sel0;
+        for (int w2 = 0; w2 < SP_W; ++w2) {
+            const int g2 = s_r[0][w2], e2 = s_r[1][w2];
+            const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
+            s_gt[w2] = sb;
+            s_eq[w2] = eb;
+            sb += g2 + take;
+            eb += e2;
+        }
+    }
+    __syncthreads();
+    int run_sel = s_gt[warp], run_eq = s_eq[warp];
+#pragma unroll
+    for (int j = 0; j < TU_ROWS; ++j) {
+        const int64_t r0 = w0 + 32 * j;
+        if (r0 >= w1) break;
+        const int64_t b = r0 + lane;
+        const int w = wt[j];
+        const uint32_t k = w ? key[j] : 0u;
+        const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
+        if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;
+        int pe = my_eq;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, pe, o);
+            if (lane >= o) pe += y;
+        }
+        const int left = eq_budget - (run_eq + pe - my_eq);
+        const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
+        const int my_sel = my_gt + take;
+        int ps = my_sel;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, ps, o);
+            if (lane >= o) ps += y;
+        }
+        int32_t* dst = out + run_sel + ps - my_sel;
+        for (int cc = 0; cc < my_sel; ++cc) dst[cc] = (int32_t) (b * R + cc);
+        run_eq += __shfl_sync(0xffffffffu, pe, 31);
+        run_sel += __shfl_sync(0xffffffffu, ps, 31);
+    }
+    if (active_nch > 1 && c == 0 && t == 0)   // past the last barrier: every arrival of the call is made
+        g_tu_base[q] = base + (unsigned long long) TU_BARS * (unsigned long long) active_nch;
+}
+
+bool tu106_topk_on() {
+    static const bool env = strata::tu106_qsa_env("STRATA_TU106_QSA_TOPK");
+    return strata::tu106_qsa_part_on(env);
+}
+
+// topk_tu_kernel's launch; `any_card` names it on every CUDA card (qsa_topk_active_parity), else STRATA_TU106_QSA_TOPK
+// decides.  False (nothing launched): off, out of static table bounds, or more CTAs than the card holds at once.
+static bool topk_tu_launch(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                           int32_t* ids, void* stream, bool any_card) {
+    if (!any_card && !tu106_topk_on()) return false;
+    const int nch = (int) ((max_blocks + SP_CH - 1) / SP_CH);
+    if (nq < 1 || nch < 1 || nq > SP_MAXQ || nch > SP_MAXCH) return false;
+    static int resident[64] = {};   // by device: the CTAs of topk_tu_kernel the card holds at once, -1 none
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (resident[dev] == 0) {
+        int per_sm = 0, sms = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, topk_tu_kernel, SP_T, 0) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+            cudaGetLastError();
+            resident[dev] = -1;
+        } else {
+            resident[dev] = per_sm * sms;
+        }
+    }
+    if (resident[dev] < (int64_t) nch * nq) return false;
+    void* args[] = {(void*) &scores, (void*) &steps, (void*) &max_blocks, (void*) &cap, (void*) &ids, (void*) &nch};
+    if (cudaLaunchCooperativeKernel((void*) topk_tu_kernel, dim3((unsigned) nch, (unsigned) nq), dim3(SP_T), args, 0,
+                                    (cudaStream_t) stream) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    return true;
+}
 #endif
+
+bool qsa_block_topk_variant(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                            int32_t* ids, void* stream, int variant) {
+#if defined(__HIPCC__)
+    (void) scores; (void) steps; (void) nq; (void) max_blocks; (void) cap; (void) ids; (void) stream; (void) variant;
+    return false;
+#else
+    if (variant == 1) return topk_tu_launch(scores, steps, nq, max_blocks, cap, ids, stream, true);
+    return max_blocks >= 16384 &&
+           qsa_block_topk_split(scores, steps, nq, max_blocks, cap, ids, (cudaStream_t) stream);
+#endif
+}
+
+bool qsa_block_scores_variant(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                              int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
+                              int variant) {
+#if defined(__HIPCC__)
+    (void) pooled; (void) dead; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) s; (void) scores;
+    (void) stream; (void) variant;
+    return false;
+#else
+    if (nq < 1 || nq > 4 || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (variant == 1) {
+        if (nq <= 1) block_scores_halve_kernel<4, 1><<<144, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
+        else if (nq <= 2) block_scores_halve_kernel<8, 2><<<144, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
+        else block_scores_halve_kernel<16, 3><<<72, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
+    } else {
+        if (nq <= 1) block_scores_halve_kernel<4><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
+        else if (nq <= 2) block_scores_halve_kernel<8><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
+        else block_scores_halve_kernel<16><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
+    }
+    return cudaGetLastError() == cudaSuccess;
+#endif
+}
 
 #if !defined(__HIPCC__)
 // ---- the prompt path's top-k with one full read of the scores (Turing).  block_topk_wide_kernel reads a query's scores
@@ -4897,10 +5182,12 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         return;
 #endif
 #if !defined(__HIPCC__)
-    // Turing decode (a window's few queries, no block count): the split kernels above; the same ids
+    // Turing decode (a window's few queries, no block count): the split kernels above (a compute capability 7.5 card with
+    // STRATA_TU106_QSA_TOPK on: as one cooperative launch where they fit the card); the same ids
     if (!old && active_blocks <= 0 && max_blocks >= 16384 && s.idx_block == R &&
         cap >= qsa_selection_width(kTopkMaxCells, s) && topk_split_device() &&
-        qsa_block_topk_split(scores, steps, nq, max_blocks, cap, ids, (cudaStream_t) stream)) {
+        (topk_tu_launch(scores, steps, nq, max_blocks, cap, ids, stream, false) ||
+         qsa_block_topk_split(scores, steps, nq, max_blocks, cap, ids, (cudaStream_t) stream))) {
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk (split): %s\n", cudaGetErrorString(e)); std::exit(1); }
         return;

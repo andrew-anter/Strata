@@ -121,6 +121,21 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream);
 
+/// The decode top-k's split path (a call of few queries with no active count; Turing's dispatch) in its two forms, named by
+/// `variant` (never the environment), for qsa_topk_active_parity and the TU106 bench: 0 the memset and the six split kernels,
+/// 1 TU106's one cooperative launch (core/tu106_qsa.hpp) on any CUDA card.  The same ids as qsa_block_topk.  False (nothing
+/// launched): HIP, a capacity under 16384 blocks, or for 1 more than 256 chunks x queries or more than the card holds resident.
+/// qsa_block_topk takes 1 itself where 0 would run and the card is a compute capability 7.5 one with STRATA_TU106_QSA_TOPK on.
+bool qsa_block_topk_variant(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                            int32_t* ids, void* stream, int variant);
+
+/// Decode block scores in its two Turing forms, named by `variant` (never the environment), for the TU106 bench:
+/// 0 block_scores_halve_kernel<<<256>>> (Turing default), 1 TU106's grid-matched unrolled halve kernel (core/tu106_qsa.hpp).
+/// Bitwise identical outputs.  False on HIP or unsupported geometry.
+bool qsa_block_scores_variant(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                              int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
+                              int variant);
+
 /// The long-context decode select (the verifier's STRATA_SELECT_LONG=1 windows; CUDA builds with
 /// STRATA_EXPERIMENTAL_SM60, elsewhere the plain calls).  qsa_block_topk_long: qsa_block_topk's ids; a call with
 /// `multi_scratch` (qsa_topk_multi_scratch_ints(nq) device ints, one call at a time per scratch, no initial value), no

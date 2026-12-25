@@ -34,6 +34,7 @@
 #include "strata/core/r9700_q4_pf.hpp"
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/sm120_series.hpp"
+#include "strata/core/sm75_series.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
 
 #if defined(__HIPCC__)
@@ -188,6 +189,8 @@ __host__ __device__ constexpr int t75_slot(int t) {
 __host__ __device__ constexpr unsigned t75_bit(int t, bool gu) { return t75_slot(t) < 0 ? 0u : 1u << (t75_slot(t) + (gu ? 0 : 8)); }
 constexpr unsigned kT75Formats = t75_bit(T_IQ3_S, true) | t75_bit(T_IQ4_NL, false) | t75_bit(T_IQ2_S, true) | t75_bit(T_IQ3_XXS, true) | t75_bit(T_IQ4_XS, true) |
                                  t75_bit(T_IQ2_XXS, true) | t75_bit(T_IQ2_XS, true);
+// STRATA_TU106_PF (a compute capability 7.5 card's switch): the signed IQ downs kKqDownGeo's sm_80+ set-up takes (below, dev_info), the routed experts of the GSQ-RCO IQ packs
+constexpr unsigned kT75IqDown = t75_bit(T_IQ2_XXS, false) | t75_bit(T_IQ2_XS, false) | t75_bit(T_IQ2_S, false) | t75_bit(T_IQ3_XXS, false) | t75_bit(T_IQ3_S, false);
 // the trellis types: 128-value blocks (32 steps of 4 weights), two 32-value sub-blocks a 64-value stage
 __host__ __device__ constexpr bool is_tq(int t) { return t == T_TQ2_T || t == T_TQK6 || t == T_TQK7; }
 __host__ __device__ constexpr int tq_k(int t) { return t == T_TQK6 ? 6 : t == T_TQK7 ? 7 : 8; }
@@ -3051,9 +3054,9 @@ template <int T> bool setup_dm16() { return setup_dm16_ww<T, 4>() && setup_dm16_
 template <int T> bool setup_dm16() { return false; }
 #endif
 // Turing: one i-quant instance pair.  The 128-row (WW 2) instance must fit and be set up; the 64-row one (WW 4: 256 weight rows, about 6 KB more shared memory) only if it fits 64 KB too.
-// A format not in kT75Formats is left out.  A failed WW 2 set-up leaves occ as it was.
-template <int T, bool GU> void t75_setup(DevInfo& d, int& occ) {
-    if ((kT75Formats & t75_bit(T, GU)) == 0) return;
+// A format not in `formats` (kT75Formats) is left out.  A failed WW 2 set-up leaves occ as it was.
+template <int T, bool GU> void t75_setup(DevInfo& d, int& occ, unsigned formats = kT75Formats) {
+    if ((formats & t75_bit(T, GU)) == 0) return;
     int o = occ;
     if (!setup_ww<T, GU, 2>(o)) return;
     int o4 = o;
@@ -3217,6 +3220,23 @@ const DevInfo& dev_info() {
             t75_setup<T_IQ2_XXS, true>(d, occ); t75_setup<T_IQ2_XS, true>(d, occ); t75_setup<T_IQ2_S, true>(d, occ);
             t75_setup<T_IQ3_XXS, true>(d, occ); t75_setup<T_IQ3_S, true>(d, occ); t75_setup<T_IQ4_XS, true>(d, occ);
             t75_setup<T_IQ4_NL, false>(d, occ);
+        }
+        // STRATA_TU106_PF_IQD=1 (OPT-IN: with STRATA_PF_FUSED=1 the int8 kernels take these pairs on Turing): the signed IQ downs of kKqDownGeo's set (IQ2_XXS, IQ2_XS,
+        // IQ2_S, IQ3_XXS, IQ3_S: the routed experts of the GSQ-RCO IQ packs, every layer of Qwen4-35B-A3B's but its IQ1_M one) on the instances sm_80+ takes - a down row
+        // walked in its 256-value super-blocks (n_ff a multiple of 256) -, which take the shared memory their gate/up does.  Their occupancy stays apart from d.occ
+        // (occ_iq_down, as on sm_80+).  Not a default: on those pairs (RTX 2070, prefill_expert_paths_bench --seq, real experts, 128 rows) the int8 kernels take
+        // 39-46 us an expert against the FP16 path's 68-71, with 30 times its error against the CPU reference (rms 1.5e-2 against 5e-4).
+        if constexpr (kKqDownGeo) {
+            static const bool t106_iqd = [] { const char* v = std::getenv("STRATA_TU106_PF_IQD"); return v != nullptr && std::atoi(v) == 1; }();
+            if (d.ok && t106_iqd && strata::sm75_switch("STRATA_TU106_PF", major, minor)) {
+                int oq = 1 << 20;
+                t75_setup<T_IQ2_XXS, false>(d, oq, kT75IqDown);
+                t75_setup<T_IQ2_XS, false>(d, oq, kT75IqDown);
+                t75_setup<T_IQ2_S, false>(d, oq, kT75IqDown);
+                t75_setup<T_IQ3_XXS, false>(d, oq, kT75IqDown);
+                t75_setup<T_IQ3_S, false>(d, oq, kT75IqDown);
+                if ((d.t75_set & kT75IqDown) != 0) d.occ_iq_down = oq;
+            }
         }
         // TUNE-0216: the K-quant pairs on Turing (UD-Q4_K_XL / UD-Q6_K_XL of Flash-Next, Qwen3.6's UD-Q4_K_XL through the Qwen3.6 copy), under the same switches as sm_80+ (a build
         // without MMQ sets them before main: own_only_switches.hpp; a build with MMQ keeps them off unless asked).  Without these instances a Turing card ran those layers on the plain
@@ -4036,6 +4056,8 @@ bool native_supported(int gu_type, int d_type) {
 #if !defined(__HIPCC__)
     if (iq_down_format(d_type)) {
         const DevInfo& d = dev_info();
+        // (Turing: both instances have to be set up there, t75_pair_ok; a set-up that did not fit 64 KB takes no layer)
+        if (d.t75 && !t75_pair_ok(d, gu_type, d_type)) return false;
         return strata::prefill::fused_tile::default_gate_format(gu_type) && d_covered_on(d_type, d) &&
                (env == 1 || strata::prefill::fused_tile::takes_by_default({d.s120, d.s121, d.sms, d.s86}, false, false, false));
     }

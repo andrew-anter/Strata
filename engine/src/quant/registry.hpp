@@ -29,6 +29,7 @@ DotX4Table avx2_dot_x4_table() noexcept; // x86/dot_avx2.cpp     (4-row shared-a
 ActTable avx_act_table() noexcept;       // x86/act_avx.cpp
 ActTable avx2_act_table() noexcept;      // x86/act_avx2.cpp
 ActTable avx512_act_table() noexcept;    // x86/act_avx512.cpp   (Arith::Avx2 bits in 512-bit lanes, Isa::Avx512)
+DotTable avx512bw_dot_table() noexcept;  // x86/dot_avx512bw.cpp (Arith::Avx2 bits, AVX-512 F/BW/DQ/VL, Isa::Avx512Bw)
 DotTable avx512_dot_table() noexcept;    // x86/dot_avx512.cpp   (Arith::Avx2 bits in 512-bit lanes, Isa::Avx512)
 DotX4Table avx512_dot_x4_table() noexcept; // x86/dot_avx512.cpp (4-row shared-activation VPDPBUSD/VPDPWSSD kernels)
 #endif

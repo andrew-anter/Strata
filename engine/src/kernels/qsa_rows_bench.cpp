@@ -1,6 +1,7 @@
 // src/kernels/qsa_rows_bench.cpp - QSAROWS (docs/QSAROWS.md): what the T rows of a verification window cost in a QSA
-// layer's decode kernels at a long context, row by row.  GPU, synthetic data at the real geometry (24 query heads x
-// 256, 2 KV heads, indexer 4 x 128, blocks of 4 cells, top-k 2048), INT8 pools, no model.
+// layer's decode kernels at a long context, row by row.  GPU, synthetic data at the compiled
+// geometry (core/geometry.hpp: q4_lite 16 query heads x 256, 2 KV heads, indexer 4 x 128, blocks of 4 cells, top-k 2048), INT8
+// pools, no model.
 //
 // The hypothesis under test: "the decode attention of the QSA layers works row by row, re-reading K/V for every row of
 // the window, so 8 layers x ~0.25 ms explain the ~2.5 ms a row the stage costs".  The kernels measured here are the
@@ -18,6 +19,7 @@
 //
 //   qsa_rows_bench [--device N] [--iters 100] [--ctx 131072] [--max-context 262144] [--rows] [--no-dense]
 //   exit 0 (77: no GPU; 1: a --rows parity failure)
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -89,7 +91,8 @@ struct Timer {
     }
 };
 
-constexpr int NH = 24, HD = 256, NKV = 2, IQ = 4, ID = 128;
+constexpr auto& kGeo = strata::core::kCompiledGeometry;   // the shape the kernels were compiled for (q4_lite: 16 query heads)
+constexpr int NH = kGeo.n_head, HD = kGeo.head_dim, NKV = kGeo.n_head_kv, IQ = kGeo.idx_q_heads, ID = kGeo.idx_key_dim;
 constexpr int MAXT = 4;
 
 struct Table {   // us[T] for T = 1..MAXT

@@ -184,4 +184,19 @@ void native_mmvq_il_tune(int rows);
 // STRATA_MMVQ_IL_PF; -1: the environment).
 void native_mmvq_il_pf(int pf);
 
+#if !defined(__HIPCC__)
+// TU106 (sm_75) dense GEMV and output-head switches (STRATA_TU106_DENSE / STRATA_TU106_HEAD).
+// Setters override the sm75_switch for in-process interleaved A/B benchmarks (-1 = env default, 0 = off, >0 = on/variant).
+void native_mmvq_set_tu106_dense(int mode);
+void native_mmvq_set_tu106_head(int mode);
+bool native_mmvq_tu106_dense_enabled();
+// Paired Q8_0 gate+up (+ optional 1-CTA bf16 scalar-gate dot when x_f32/gate_inp_bf16/g_out are non-null) and
+// Q8_0 down (+ optional fused sigmoid(g_raw) row scale when g_raw is non-null); bitwise the separate launches.
+bool native_q8_0_tu106_pair_gate(const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
+                                 const float* x_f32, const uint16_t* gate_inp_bf16, float* g_out,
+                                 int n_in, int n_out, int ncols, void* stream);
+bool native_q8_0_tu106_down_scale(const void* w, const void* x_q8_1, const float* g_raw, float* y,
+                                  int n_in, int n_out, int ncols, void* stream);
+#endif
+
 } // namespace strata::kernels

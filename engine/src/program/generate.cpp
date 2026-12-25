@@ -1501,7 +1501,7 @@ void usage() {
 #endif
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
-                 "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
+                 "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 4096) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
                  "  --kv-grow            the K/V takes VRAM only for the cells the requests reach and the expert\n"
@@ -6492,7 +6492,9 @@ int main(int argc, char** argv) {
 #endif
 #else
         std::fprintf(stderr, "strata generate: CPU expert kernels: %s\n",
-                     !strata::kernels::cpu::cpu_avx2_ok()
+                     strata::kernels::cpu::cpu_avx512bw_ok() && std::getenv("STRATA_NO_IQ512") == nullptr
+                         ? "AVX-512BW"
+                     : !strata::kernels::cpu::cpu_avx2_ok()
                          ? (strata::kernels::cpu::cpu_avx1_ok() && std::getenv("STRATA_NO_IQ128") == nullptr
                             ? "AVX1 (older-CPU build)"
                             : "ggml-cpu (older-CPU build)")
@@ -31638,17 +31640,23 @@ int main(int argc, char** argv) {
             if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
                 // KV streaming, cumulative over the process: blocks the selections named vs blocks read from RAM
                 // (this device's owned ordinals; a split's other stages hold theirs)
-                uint64_t miss = 0, look = 0;
+                // overflow_count counts the calls that could not make every selected block resident (their cells
+                // were masked): how often is what tells whether --kv-resident is too small for this card
+                uint64_t miss = 0, look = 0, over_n = 0, calls = 0;
                 bool over = false;
                 for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
                     const strata::kernels::KvStreamCounters c =
                         strata::kernels::kv_stream_counters(ss.qsa_states[ss.qsa_ord0 + j].map);
-                    miss += c.misses; look += c.lookups; over = over || c.overflow;
+                    miss += c.misses; look += c.lookups; calls += c.calls;
+                    over = over || c.overflow; over_n += c.overflow_count;
                 }
+                char over_txt[64] = "";
+                if (over) std::snprintf(over_txt, sizeof over_txt, " (%llu of %llu calls)", (unsigned long long) over_n,
+                                        (unsigned long long) calls);
                 std::fprintf(stderr, "strata serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
-                                     "from RAM%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
+                                     "from RAM%s%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
                              (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
-                             over ? " - OVERFLOW (too few resident cells)" : "");
+                             over ? " - OVERFLOW (too few resident cells)" : "", over_txt);
             }
             if (sfx_windows > 0)
                 std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",

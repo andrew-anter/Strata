@@ -5,12 +5,16 @@
 #include "strata/kernels/kv_q8.hpp"
 
 #include <cuda_runtime.h>
+#if !defined(__HIPCC__)
+#include "strata/core/tu106_qsa.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace strata::kernels {
 namespace {
@@ -89,15 +93,89 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
     return excl;
 }
 
+#if !defined(__HIPCC__)
+// TU106 (RTX 2070, STRATA_TU106_QSA_RESOLVE, core/tu106_qsa.hpp): fast step 1 when page_size is a power of two.
+// Uses bit-shift instead of integer division, warp shuffle for the neighbor id (halving ids loads), and batches two
+// strides (2,048 cells) per query in flight while keeping register count <= 32.
+__device__ __forceinline__ void tu_lookups(KvStreamMap m, const int32_t* __restrict__ ids,
+                                           const int32_t* __restrict__ steps, int n_q, int cap, int pshift, int epoch,
+                                           int& lookups, int* s_nmiss) {
+    const int tid = (int) threadIdx.x, lane = tid & 31;
+    for (int q = 0; q < n_q; ++q) {
+        const int width = steps[q * kStepCount + kStepWidth];
+        const int32_t* qi = ids + (long long) q * cap;
+        int i = tid;
+        // Fast batched pair (stride 0 and stride 1 = first 2048 cells, covering ~99.9% of a 2051-cell selection)
+        if (width > RT) {
+            const int i0 = tid, i1 = tid + RT;
+            const int b0 = (int) ((uint32_t) qi[i0] >> pshift);
+            const bool v1 = i1 < width;
+            const int b1 = v1 ? (int) ((uint32_t) qi[i1] >> pshift) : -1;
+            const int pb0_s = __shfl_up_sync(0xffffffffu, b0, 1);
+            const int pb1_s = __shfl_up_sync(0xffffffffu, b1, 1);
+            const int pb0 = lane > 0 ? pb0_s : (i0 > 0 ? (int) ((uint32_t) qi[i0 - 1] >> pshift) : -1);
+            const int pb1 = lane > 0 ? pb1_s : (v1 ? (int) ((uint32_t) qi[i1 - 1] >> pshift) : -1);
+            const bool a0 = (b0 != pb0);
+            const bool a1 = v1 && (b1 != pb1);
+            const int sl0 = a0 ? m.page_table[b0] : -3;
+            const int sl1 = a1 ? m.page_table[b1] : -3;
+            if (a0) {
+                ++lookups;
+                if (sl0 >= 0) {
+                    m.slot_stamp[sl0] = epoch;
+                    m.slot_ref[sl0] = 1;
+                } else if (sl0 == -1 && atomicCAS(&m.page_table[b0], -1, -2) == -1) {
+                    m.miss_block[atomicAdd(s_nmiss, 1)] = b0;
+                }
+            }
+            if (a1) {
+                ++lookups;
+                if (sl1 >= 0) {
+                    m.slot_stamp[sl1] = epoch;
+                    m.slot_ref[sl1] = 1;
+                } else if (sl1 == -1 && atomicCAS(&m.page_table[b1], -1, -2) == -1) {
+                    m.miss_block[atomicAdd(s_nmiss, 1)] = b1;
+                }
+            }
+            i = tid + 2 * RT;
+        }
+        for (; i < width; i += RT) {
+            const int b = (int) ((uint32_t) qi[i] >> pshift);
+            if (i > 0 && (int) ((uint32_t) qi[i - 1] >> pshift) == b) continue;
+            ++lookups;
+            const int sl = m.page_table[b];
+            if (sl >= 0) {
+                m.slot_stamp[sl] = epoch;
+                m.slot_ref[sl] = 1;
+            } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+                m.miss_block[atomicAdd(s_nmiss, 1)] = b;
+            }
+        }
+    }
+}
+#endif
+
+// `TU`: STRATA_TU106_QSA_RESOLVE's step 1 (tu_lookups) and ballot/subtraction clock sweep
+template <bool TU>
 __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __restrict__ ids,
                                              const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
-    __shared__ int s_nmiss, s_lookups, s_cut;
+    __shared__ int s_nmiss, s_lookups, s_cut, s_total;
     __shared__ int warp_sums[32];
     const int epoch = m.ctl[0] + 1;
     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
     __syncthreads();
     // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
     int lookups = 0;
+    bool done = false;
+#if !defined(__HIPCC__)
+    if constexpr (TU) {
+        if ((page_size & (page_size - 1)) == 0) {
+            tu_lookups(m, ids, steps, n_q, cap, __ffs(page_size) - 1, epoch, lookups, &s_nmiss);
+            done = true;
+        }
+    }
+#endif
+    if (!done)
     for (int q = 0; q < n_q; ++q) {
         const int width = steps[q * kStepCount + kStepWidth];
         const int32_t* qi = ids + (long long) q * cap;
@@ -121,17 +199,52 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     const int need = s_nmiss, n = (int) m.n_slots;
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
-        const int j = (int) (((long long) hand + threadIdx.x) % n);
+        int j;
+        if constexpr (TU) {
+            j = hand + (int) threadIdx.x;
+            if (j >= n) j -= n;
+        } else {
+            j = (int) (((long long) hand + threadIdx.x) % n);
+        }
         const bool mine = m.slot_stamp[j] == epoch;
         const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
-        int total = 0;
-        const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
+        int total = 0, rank = 0;
         const int want = need - got;
-        if (threadIdx.x == 0) s_cut = RT;
-        __syncthreads();
-        if (cand && rank == want - 1) s_cut = threadIdx.x + 1;   // the hand stops just past the last slot taken
-        __syncthreads();
-        const int cut = s_cut;
+        int cut;
+        if constexpr (TU) {
+            const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
+            const unsigned mb = __ballot_sync(0xffffffffu, cand);
+            const int w_excl = __popc(mb & ((1u << lane) - 1u));
+            if (lane == 31) warp_sums[warp] = __popc(mb);
+            if (tid == 0) s_cut = RT;
+            __syncthreads();
+            if (warp == 0) {
+                const int c_w = warp_sums[lane];
+                int v = c_w;
+#pragma unroll
+                for (int o = 1; o < 32; o <<= 1) {
+                    const int y = __shfl_up_sync(0xffffffffu, v, o);
+                    if (lane >= o) v += y;
+                }
+                warp_sums[lane] = v - c_w;
+                if (lane == 31) s_total = v;
+            }
+            __syncthreads();
+            total = s_total;
+            rank = w_excl + warp_sums[warp];
+            if (total >= want) {
+                if (cand && rank == want - 1) s_cut = tid + 1;
+                __syncthreads();
+            }
+            cut = s_cut;
+        } else {
+            rank = block_scan(cand ? 1 : 0, warp_sums, total);
+            if (threadIdx.x == 0) s_cut = RT;
+            __syncthreads();
+            if (cand && rank == want - 1) s_cut = threadIdx.x + 1;   // the hand stops just past the last slot taken
+            __syncthreads();
+            cut = s_cut;
+        }
         if (cand && rank < want) {
             m.miss_slot[got + rank] = j;
             m.slot_stamp[j] = epoch;   // taken: a sweep that wraps around must not take it twice
@@ -139,14 +252,21 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
             m.slot_ref[j] = 0;
         }
         got += total < want ? total : want;
-        hand = (int) (((long long) hand + cut) % n);
+        if constexpr (TU) {
+            hand += cut;
+            if (hand >= n) hand -= n;
+        } else {
+            hand = (int) (((long long) hand + cut) % n);
+        }
         __syncthreads();
     }
     // 3. re-point the table; the copy kernel fills the slots
     const int placed = got < need ? got : need;
     for (int k = threadIdx.x; k < need; k += RT) {
         const int b = m.miss_block[k];
-        if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: never happens with a legal n_slots
+        // overflow: the rows of one window named more distinct blocks than there are slots (possible from the
+        // 1024 slots of a card short on VRAM); the attention kernels mask these cells with weight 0
+        if (k >= placed) { m.page_table[b] = -1; continue; }
         const int sl = m.miss_slot[k];
         const int old = m.slot_block[sl];
         if (old >= 0) m.page_table[old] = -1;
@@ -170,8 +290,16 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
 __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
                                                      const int32_t* __restrict__ steps, int n_q, int cap,
                                                      int page_size) {
-    resolve_body(m, ids, steps, n_q, cap, page_size);
+    resolve_body<false>(m, ids, steps, n_q, cap, page_size);
 }
+
+#if !defined(__HIPCC__)
+__global__ void __launch_bounds__(RT) resolve_tu_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
+                                                        const int32_t* __restrict__ steps, int n_q, int cap,
+                                                        int page_size) {
+    resolve_body<true>(m, ids, steps, n_q, cap, page_size);
+}
+#endif
 
 // Lean per-kernel parameter structs to stay well within CUDA's 4 KB pass-by-value kernel argument limit.
 struct KvResolveMapGroups {
@@ -199,7 +327,7 @@ __global__ void __launch_bounds__(RT) resolve_groups_kernel(KvResolveMapGroups m
     const KvStreamMap m = mg.map[g];
     const int first = mg.first[g];
     const int n_q = mg.ntok[g];
-    resolve_body(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size);
+    resolve_body<false>(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size);
 }
 
 // One block-row per distinct streamed slot (blockIdx.y = g): copies that slot's missed blocks from host into VRAM.
@@ -233,6 +361,51 @@ __global__ void copy_kernel(KvStreamMap m, Runs r) {
         }
     }
 }
+
+#if !defined(__HIPCC__)
+// TU106 (STRATA_TU106_QSA_RESOLVE): zero-stack single-step copy for INT8 blocks (K 2048 B, V 2048 B, K-scale 64 B,
+// V-scale 64 B: 128 threads issue all 4 runs simultaneously with zero local stack frame and early-exit when blockIdx.x >= need).
+__global__ void __launch_bounds__(128) copy_tu_i8_kernel(KvStreamMap m, const uint8_t* __restrict__ sk,
+                                                         uint8_t* __restrict__ dk, const uint8_t* __restrict__ sv,
+                                                         uint8_t* __restrict__ dv, const uint8_t* __restrict__ sks,
+                                                         uint8_t* __restrict__ dks, const uint8_t* __restrict__ svs,
+                                                         uint8_t* __restrict__ dvs) {
+    const int need = m.ctl[2];
+    if ((int) blockIdx.x >= need) return;
+    const int t = (int) threadIdx.x;
+    const long long o_kv = (long long) t * 16;
+    for (int k = (int) blockIdx.x; k < need; k += (int) gridDim.x) {
+        const long long b = m.miss_block[k], sl = m.miss_slot[k];
+        const uint4 vk = *reinterpret_cast<const uint4*>(sk + b * 2048 + o_kv);
+        const uint4 vv = *reinterpret_cast<const uint4*>(sv + b * 2048 + o_kv);
+        uint4 vs{};
+        if (t < 4) vs = *reinterpret_cast<const uint4*>(sks + b * 64 + (long long) t * 16);
+        else if (t < 8) vs = *reinterpret_cast<const uint4*>(svs + b * 64 + (long long) (t - 4) * 16);
+        *reinterpret_cast<uint4*>(dk + sl * 2048 + o_kv) = vk;
+        *reinterpret_cast<uint4*>(dv + sl * 2048 + o_kv) = vv;
+        if (t < 4) *reinterpret_cast<uint4*>(dks + sl * 64 + (long long) t * 16) = vs;
+        else if (t < 8) *reinterpret_cast<uint4*>(dvs + sl * 64 + (long long) (t - 4) * 16) = vs;
+    }
+}
+
+bool copy_tu_is_i8_4k(const Runs& r) {
+    return r.n == 4 && r.len[0] == 2048 && r.len[1] == 2048 && r.len[2] == 64 && r.len[3] == 64;
+}
+
+void launch_copy_tu(KvStreamMap m, const Runs& r, unsigned ctas, cudaStream_t st) {
+    if (copy_tu_is_i8_4k(r)) {
+        copy_tu_i8_kernel<<<ctas, 128, 0, st>>>(m, r.src[0], r.dst[0], r.src[1], r.dst[1],
+                                                r.src[2], r.dst[2], r.src[3], r.dst[3]);
+    } else {
+        copy_kernel<<<ctas, 128, 0, st>>>(m, r);
+    }
+}
+
+bool tu106_resolve_on() {
+    static const bool env = strata::tu106_qsa_env("STRATA_TU106_QSA_RESOLVE");
+    return strata::tu106_qsa_part_on(env);
+}
+#endif
 
 __global__ void reset_kernel(KvStreamMap m) {
     const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
@@ -692,8 +865,9 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
         std::exit(1);
     }
     // one sweep step looks at RT consecutive slots `(hand + thread) % n_slots`; with fewer slots than RT two
-    // threads see the same slot and may both take it for two different misses.  The engine never streams with fewer
-    // than qsa_kv_resident_min() / page_size = 5,120 slots, so this is a guard, not a limit.
+    // threads see the same slot and may both take it for two different misses.  The engine streams with at least
+    // qsa_kv_resident_min() / page_size = 4096 / 4 = 1,024 slots (the help text's 20480 is older), so this is a
+    // guard, not a limit.
     if (m.n_slots < RT) {
         std::fprintf(stderr, "kv_stream: %lld slots is fewer than the resolve block (%d): the clock sweep would take a "
                              "slot twice\n", (long long) m.n_slots, RT);
@@ -701,6 +875,17 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     }
     const cudaStream_t cs = (cudaStream_t) stream;
     const Runs r = runs_of(slots, host, fmt, s);
+#if !defined(__HIPCC__)
+    // STRATA_TU106_QSA_RESOLVE: the batched step 1 and the one-step copy (decided before either runs: a resolve cannot
+    // be repeated)
+    if (tu106_resolve_on()) {
+        resolve_tu_kernel<<<1, RT, 0, cs>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+        check("resolve");
+        launch_copy_tu(m, r, 72u, cs);
+        check("copy");
+        return;
+    }
+#endif
     if (kv_stream_fast_enabled()) {
         const int ps = (int) s.page_size;
         resolve_fast_kernel<<<1, RT, 0, cs>>>(m, ids, steps, (int) n_q, (int) cap, pow2_shift(ps), ps);
@@ -819,10 +1004,51 @@ void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int 
             check("unstage");
 }
 
+void kv_stream_resolve_only(const KvStreamMap& m, const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap,
+                            const QsaShapes& s, void* stream, int variant) {
+    if (n_q <= 0) return;
+    const cudaStream_t st = (cudaStream_t) stream;
+#if !defined(__HIPCC__)
+    if (variant == 1) {
+        resolve_tu_kernel<<<1, RT, 0, st>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+        check("resolve");
+        return;
+    }
+#else
+    (void) variant;
+#endif
+    resolve_kernel<<<1, RT, 0, st>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+    check("resolve");
+}
+
+void kv_stream_copy_only(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                         const QsaShapes& s, void* stream, int variant, int copy_ctas) {
+    const cudaStream_t st = (cudaStream_t) stream;
+    const Runs r = runs_of(slots, host, fmt, s);
+#if !defined(__HIPCC__)
+    if (variant == 1) {
+        launch_copy_tu(m, r, (unsigned) copy_ctas, st);
+        check("copy");
+        return;
+    }
+#else
+    (void) variant;
+#endif
+    copy_kernel<<<(unsigned) copy_ctas, 128, 0, st>>>(m, r);
+    check("copy");
+}
+
 KvStreamCounters kv_stream_counters(const KvStreamMap& m) {
-    int32_t c[kKvCtlInts] = {};
+    int32_t c[kKvCtlInts] = {}, c2[kKvCtlInts];
     KvStreamCounters r;
-    if (m.ctl == nullptr || cudaMemcpy(c, m.ctl, sizeof(c), cudaMemcpyDeviceToHost) != cudaSuccess) return r;
+    if (m.ctl == nullptr) return r;
+    // the counters are read while decode may still update them: a copy taken mid-update is torn (a request's summary
+    // once printed 7e13 block reads), so take the first of two equal copies
+    for (int tries = 0; ; ++tries) {
+        if (cudaMemcpy(c, m.ctl, sizeof(c), cudaMemcpyDeviceToHost) != cudaSuccess) return r;
+        if (tries >= 8 || cudaMemcpy(c2, m.ctl, sizeof(c2), cudaMemcpyDeviceToHost) != cudaSuccess) break;
+        if (std::memcmp(c, c2, sizeof(c)) == 0) break;
+    }
     const unsigned long long* u = reinterpret_cast<const unsigned long long*>(c + 4);
     r.misses = u[0];
     r.lookups = u[1];

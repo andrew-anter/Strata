@@ -111,9 +111,12 @@ bool cpu_avx512_ok() {
     return ok;
 }
 
-bool cpu_avx512bw_ok() {
+bool cpu_avx512bw_ok() {                              // AVX-512 F/DQ/BW/VL and no VNNI (Skylake-SP / Skylake-X): the tier iq_avx512bw.cpp is for
     static const bool ok = [] {
-        if (const char* f = std::getenv("STRATA_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
+        if (!cpu_isa_free()) return false;
+        // a VNNI CPU keeps the tiers it has (iq_avx512.cpp, else AVX-2): these kernels were measured on a Xeon W-2135 only
+        if (cpu_vnni_ok() || cpu_avx512_ok()) return false;
+        if (const char* e = std::getenv("STRATA_TU106_AVX512"); e != nullptr && e[0] != '\0' && std::atoi(e) == 0) return false;
         unsigned r[4] = {0, 0, 0, 0};
         auto cpuid = [&](unsigned leaf, unsigned sub) {
 #if defined(_MSC_VER)

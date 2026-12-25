@@ -1871,6 +1871,49 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     }
     if (!w64_tc_ran) {
 #endif
+#if !defined(__HIPCC__)
+    // TU106 (sm_75, STRATA_TU106_DENSE): paired Q8_0 gate+up (with bf16 scalar-gate CTA when native_bf16 applies),
+    // fused swiglu+q8_1, and Q8_0 down with fused sigmoid row scale. Bitwise identical to the separate launches.
+    if (nw.gate_type == 8 && nw.up_type == 8 && nw.down_type == 8 && n_tok >= 1 && n_tok <= 4 &&
+#ifdef STRATA_WITH_LOOP
+        !has_sh_lora &&
+#endif
+        fused_swiglu_q81_enabled() && native_mmvq_tu106_dense_enabled()) {
+        const bool fuse_gate = !gate_deferred && native_bf16 && (n_tok == 1 || batch) &&
+                               x != nullptr && gate_inp_bf16 != nullptr && g != nullptr && n_embd == 2048 &&
+                               ((reinterpret_cast<uintptr_t>(x) & 7u) == 0) &&
+                               ((reinterpret_cast<uintptr_t>(gate_inp_bf16) & 3u) == 0);
+        if (native_q8_0_tu106_pair_gate(nw.gate_data, nw.up_data, x_q8_1, gate, up,
+                                        fuse_gate ? x : nullptr, fuse_gate ? gate_inp_bf16 : nullptr,
+                                        fuse_gate ? g : nullptr, (int) n_embd, (int) n_ff, n_tok, stream)) {
+            native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
+            if (!native_q8_0_tu106_down_scale(nw.down_data, nw.q8_1, fuse_gate ? g : nullptr, out,
+                                              (int) n_ff, (int) n_embd, n_tok, stream)) {
+                native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+                if (fuse_gate) launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
+            }
+            if (fuse_gate || gate_deferred) {
+                const cudaError_t e = cudaGetLastError();
+                if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
+                return;
+            }
+            // non-native_bf16 or !batch: fall through to legacy scalar gate + scale
+            for (int t = 0; t < n_tok; ++t) {
+                if (native_bf16) {
+                    bf16_gemv_fp32_mmvf(x + (size_t) t * n_embd, gate_inp_bf16, g + t, n_embd, 1, stream);
+                    native_scalar_sigmoid_kernel<<<1, 1, 0, cs>>>(g + t);
+                } else {
+                    scalar_gate_kernel<<<1, 256, 0, cs>>>(x_bf16 + (size_t) t * n_embd, gate_inp_bf16, g + t, (int) n_embd);
+                }
+            }
+            scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok), THREADS, 0, cs>>>(
+                out, g, (int) n_embd);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
+            return;
+        }
+    }
+#endif
     // S26 STRATA_LFUSE (gate_deferred): gate and up in one launch where the pair applies (bitwise the two calls).
     // When interleaved MMVQ covers gate/up (e.g. IQ4_XS / Q4_K / Q5_K / Q6_K) and q8_1_il scratch is provided,
     // use bit-exact native_mmvq_il instead of plain native_mmvq for much higher memory bandwidth.

@@ -4128,6 +4128,162 @@ __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const v
     }
 }
 
+#if !defined(__HIPCC__)
+// ---- the dequantize on Turing (STRATA_TU106_PF, tu106_dq_on below): the prompt path's FP16 experts dequantize every
+// routed expert of a chunk (3 M values an expert at q4_lite), and the kernels above give it one warp per super-block
+// (12,288 blocks of 32 threads an expert, at most 16 resident warps an SM on Turing) and 8 two-byte stores a thread.
+// These give the SAME bytes for the i-quants of the GSQ-RCO packs (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_M): every
+// value is its dq_* function's own expression in the same order, only the launch and the memory access differ.  Blocks of
+// 256 threads; a thread's 8 values leave as one 16-byte store; the format's codebook (and ksigns_iq2xs) is read where it lies
+// (1-8 KB, L1's), so a block takes no shared memory and can sit on a multiprocessor beside a GEMM's blocks (32 KB each).
+// Lane l decodes dq_*'s (ib, il) = (l % 8, l / 8): values 32 ib + 8 il .. + 7.  A warp's super-blocks are s, s + W, .. (W = 8 x the
+// grid): DQT_K of them are loaded before the first is decoded and one more as each is decoded, so that DQT_K loads are in
+// flight (a warp's step is not one load latency long).
+// Measured on the RTX 2070 (36 SMs, prefill_expert_paths_bench --seq, 16 real experts of each of the pack's 40 layers, the minimum over
+// the rounds): an expert's gate/up + down matrices (3,145,728 values) 48.9 -> 23.7 us over the pack (IQ3_S / IQ3_S: 48.6 -> 24.2, gate/up
+// 31.9 -> 16.9, down 16.7 -> 7.3).  The one-warp kernels: one warp a super-block, 8 two-byte stores a thread.
+__device__ __forceinline__ float dqt_h2f(uint32_t h) { return __half2float(__ushort_as_half((unsigned short) h)); }
+__device__ __forceinline__ uint32_t dqt_u16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
+__device__ __forceinline__ float dqt_b(uint32_t w, int j) { return (float) ((w >> 8 * j) & 0xff); }
+__device__ __forceinline__ float dqt_sg(uint32_t s, int j) { return s & (1u << j) ? -1.f : 1.f; }   // kmask_iq2xs[j] = 1 << j
+__device__ __forceinline__ uint32_t dqt_h2(float a, float b) {
+    return (uint32_t) __half_as_ushort(cvt<__half>(a)) | ((uint32_t) __half_as_ushort(cvt<__half>(b)) << 16);
+}
+// cvt<__half>(d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f)) for j = 0..7, grid bytes 0..3 in lo and 4..7 in hi
+__device__ __forceinline__ uint4 dqt_grid8(float d, uint32_t lo, uint32_t hi, uint32_t s) {
+    uint4 o;
+    o.x = dqt_h2(d * dqt_b(lo, 0) * dqt_sg(s, 0), d * dqt_b(lo, 1) * dqt_sg(s, 1));
+    o.y = dqt_h2(d * dqt_b(lo, 2) * dqt_sg(s, 2), d * dqt_b(lo, 3) * dqt_sg(s, 3));
+    o.z = dqt_h2(d * dqt_b(hi, 0) * dqt_sg(s, 4), d * dqt_b(hi, 1) * dqt_sg(s, 5));
+    o.w = dqt_h2(d * dqt_b(hi, 2) * dqt_sg(s, 6), d * dqt_b(hi, 3) * dqt_sg(s, 7));
+    return o;
+}
+// per format: bs bytes a super-block, the codebook (tab_words 32-bit words), ksg = it reads ksigns_iq2xs; load() takes a
+// lane's bytes of the super-block at b, dec() its 8 values (dq_iq2_xxs ... dq_iq1_m, the same expressions)
+template <int TY> struct DqT;
+template <> struct DqT<16> {   // IQ2_XXS: d | qs u16[32]
+    static constexpr int bs = 66, tab_words = 512, ksg = 1;
+    __device__ static const uint32_t* gtab() { return reinterpret_cast<const uint32_t*>(iq2xxs_grid); }
+    struct F { uint32_t d, i, a; };
+    __device__ static F load(const uint8_t* b, int ib, int il) {
+        return {dqt_u16(b), b[2 + 8 * ib + il], dqt_u16(b + 6 + 8 * ib) | (dqt_u16(b + 8 + 8 * ib) << 16)};
+    }
+    __device__ static uint4 dec(const F& f, int, int il, const uint32_t* tab, const uint8_t* ksg) {
+        const float d = dqt_h2f(f.d) * (0.5f + (f.a >> 28)) * 0.25f;
+        return dqt_grid8(d, tab[2 * f.i], tab[2 * f.i + 1], ksg[(f.a >> 7 * il) & 127]);
+    }
+};
+template <> struct DqT<17> {   // IQ2_XS: d | qs u16[32] | scales[8]
+    static constexpr int bs = 74, tab_words = 1024, ksg = 1;
+    __device__ static const uint32_t* gtab() { return reinterpret_cast<const uint32_t*>(iq2xs_grid); }
+    struct F { uint32_t d, q, sc; };
+    __device__ static F load(const uint8_t* b, int ib, int il) { return {dqt_u16(b), dqt_u16(b + 2 + 8 * ib + 2 * il), b[66 + ib]}; }
+    __device__ static uint4 dec(const F& f, int, int il, const uint32_t* tab, const uint8_t* ksg) {
+        const float d = dqt_h2f(f.d) * (0.5f + (int) ((f.sc >> 4 * (il / 2)) & 0xf)) * 0.25f;
+        const int g = 2 * (int) (f.q & 511);
+        return dqt_grid8(d, tab[g], tab[g + 1], ksg[f.q >> 9]);
+    }
+};
+template <> struct DqT<22> {   // IQ2_S: d | qs[64] (grid bytes, then signs) | qh[8] | scales[8]
+    static constexpr int bs = 82, tab_words = 2048, ksg = 0;
+    __device__ static const uint32_t* gtab() { return reinterpret_cast<const uint32_t*>(iq2s_grid); }
+    struct F { uint32_t d, q, sg, qh, sc; };
+    __device__ static F load(const uint8_t* b, int ib, int il) {
+        return {dqt_u16(b), b[2 + 4 * ib + il], b[34 + 4 * ib + il], b[66 + ib], b[74 + ib]};
+    }
+    __device__ static uint4 dec(const F& f, int, int il, const uint32_t* tab, const uint8_t*) {
+        const float d = dqt_h2f(f.d) * (0.5f + (int) ((f.sc >> 4 * (il / 2)) & 0xf)) * 0.25f;
+        const int g = 2 * (int) (f.q | ((f.qh << (8 - 2 * il)) & 0x300));
+        return dqt_grid8(d, tab[g], tab[g + 1], f.sg);
+    }
+};
+template <> struct DqT<18> {   // IQ3_XXS: d | qs[64] grid bytes | 8 x u32 scale + signs
+    static constexpr int bs = 98, tab_words = 256, ksg = 1;
+    __device__ static const uint32_t* gtab() { return iq3xxs_grid; }
+    struct F { uint32_t d, q, a; };
+    __device__ static F load(const uint8_t* b, int ib, int il) {
+        return {dqt_u16(b), dqt_u16(b + 2 + 8 * ib + 2 * il), dqt_u16(b + 66 + 4 * ib) | (dqt_u16(b + 68 + 4 * ib) << 16)};
+    }
+    __device__ static uint4 dec(const F& f, int, int il, const uint32_t* tab, const uint8_t* ksg) {
+        const float d = dqt_h2f(f.d) * (0.5f + (f.a >> 28)) * 0.5f;
+        return dqt_grid8(d, tab[f.q & 0xff], tab[f.q >> 8], ksg[(f.a >> 7 * il) & 127]);
+    }
+};
+template <> struct DqT<21> {   // IQ3_S: d | qs[64] | qh[8] | signs[32] | scales[4]
+    static constexpr int bs = 110, tab_words = 512, ksg = 0;
+    __device__ static const uint32_t* gtab() { return iq3s_grid; }
+    struct F { uint32_t d, q, qh, sg, sc; };
+    __device__ static F load(const uint8_t* b, int ib, int il) {
+        return {dqt_u16(b), dqt_u16(b + 2 + 8 * ib + 2 * il), b[66 + ib], b[74 + 4 * ib + il], b[106 + ib / 2]};
+    }
+    __device__ static uint4 dec(const F& f, int ib, int il, const uint32_t* tab, const uint8_t*) {
+        const float d = dqt_h2f(f.d) * (1 + 2 * (int) ((f.sc >> 4 * (ib % 2)) & 0xf));
+        return dqt_grid8(d, tab[(f.q & 0xff) | ((f.qh << (8 - 2 * il)) & 256)], tab[(f.q >> 8) | ((f.qh << (7 - 2 * il)) & 256)], f.sg);
+    }
+};
+template <> struct DqT<29> {   // IQ1_M: qs[32] | qh[16] | scales u16[4] (the fp16 scale in their top nibbles)
+    static constexpr int bs = 56, tab_words = 2048, ksg = 0;
+    __device__ static const uint32_t* gtab() { return iq1s_grid_gpu; }
+    struct F { uint32_t q, qh, s01, s23; };
+    __device__ static F load(const uint8_t* b, int ib, int il) {
+        return {b[4 * ib + il], b[32 + 2 * ib + il / 2], *reinterpret_cast<const uint32_t*>(b + 48), *reinterpret_cast<const uint32_t*>(b + 52)};
+    }
+    __device__ static uint4 dec(const F& f, int ib, int il, const uint32_t* tab, const uint8_t*) {
+        const uint32_t sc0 = f.s01 & 0xffff, sc1 = f.s01 >> 16, sc2 = f.s23 & 0xffff, sc3 = f.s23 >> 16;
+        const uint32_t u16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000);
+        const int ib16 = 2 * ib + il / 2;
+        const uint32_t scw = ((ib16 < 8 ? f.s01 : f.s23) >> (16 * ((ib16 / 4) & 1))) & 0xffff;   // sc[ib16 / 4]
+        const float d = dqt_h2f(u16) * (2 * (int) ((scw >> 3 * (ib16 % 4)) & 0x7) + 1);
+        const float delta = f.qh & (0x08 << 4 * (il % 2)) ? -1 - IQ1M_DELTA : -1 + IQ1M_DELTA;
+        uint32_t g0 = tab[f.q | (((f.qh >> 4 * (il % 2)) & 7) << 8)];
+        const uint32_t g1 = (g0 >> 4) & 0x0f0f0f0f;
+        g0 &= 0x0f0f0f0f;
+        uint4 o;
+        o.x = dqt_h2(d * (dqt_b(g0, 0) + delta), d * (dqt_b(g0, 1) + delta));
+        o.y = dqt_h2(d * (dqt_b(g0, 2) + delta), d * (dqt_b(g0, 3) + delta));
+        o.z = dqt_h2(d * (dqt_b(g1, 0) + delta), d * (dqt_b(g1, 1) + delta));
+        o.w = dqt_h2(d * (dqt_b(g1, 2) + delta), d * (dqt_b(g1, 3) + delta));
+        return o;
+    }
+};
+// GU: dst super-block s of the interleaved gate/up matrix (row R = s / per_row: gate row R / 2 when R is even, else up
+// row R / 2), src0 = gate and src1 = up; else the flat matrix src0 -> y
+constexpr int DQT_K = 8;
+template <int TY, bool GU>
+__global__ void __launch_bounds__(256, 2) dequant_tu106_kernel(const uint8_t* __restrict__ src0, const uint8_t* __restrict__ src1,
+                                                               int per_row, int n_sb, __half* __restrict__ y) {
+    using D = DqT<TY>;
+    // the codebook (and ksigns_iq2xs) is read where it lies (L1 holds its 1-8 KB): the block takes no shared memory, so that it can sit
+    // on a multiprocessor beside a GEMM's blocks (the dequantize of a side stream)
+    const uint32_t* const tab = D::gtab();
+    const uint8_t* const ksg = D::ksg ? ksigns_iq2xs : nullptr;
+    const int lane = threadIdx.x & 31, ib = lane & 7, il = lane >> 3;
+    const int W = gridDim.x * 8;
+    auto at = [&](int s) -> const uint8_t* {
+        if constexpr (!GU) return src0 + (size_t) s * D::bs;
+        const int R = s / per_row, c = s - R * per_row;
+        return ((R & 1) ? src1 : src0) + ((size_t) (R >> 1) * per_row + c) * D::bs;
+    };
+    auto out = [&](int s) { return reinterpret_cast<uint4*>(y + (size_t) s * QK_K + 32 * ib + 8 * il); };
+    int s = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int count = s < n_sb ? (n_sb - 1 - s) / W + 1 : 0;   // this warp's super-blocks
+    typename D::F f[DQT_K] = {};
+    #pragma unroll
+    for (int k = 0; k < DQT_K; ++k)
+        if (k < count) f[k] = D::load(at(s + k * W), ib, il);
+    for (int i0 = 0; i0 < count; i0 += DQT_K) {
+        #pragma unroll
+        for (int k = 0; k < DQT_K; ++k) {
+            const int i = i0 + k;
+            typename D::F n = {};
+            if (i + DQT_K < count) n = D::load(at(s + (i + DQT_K) * W), ib, il);
+            if (i < count) *out(s + i * W) = D::dec(f[k], ib, il, tab, ksg);
+            f[k] = n;
+        }
+    }
+}
+#endif  // !__HIPCC__
+
 // the types dq_dispatch dequantizes
 bool is_iq(int t) {
     return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 || t == 11 ||
@@ -6297,6 +6453,62 @@ bool launch_dequant_gu_f16_r9700(int t, const void* gate, const void* up, int64_
 }
 }  // namespace
 #endif
+#if !defined(__HIPCC__)
+namespace {
+// STRATA_TU106_PF (strata::sm75_switch: on by default on a compute capability 7.5 card, =0 off), and its sub-switch
+// STRATA_TU106_PF_DQ=0 for the dequantize alone: dequant_tu106_kernel in place of dequant_flat_kernel /
+// dequant_gu_kernel for the formats it has.  Per device, read once; iq_dequant_tu106_force (the bench) overrides it.
+int g_tu106_dq_force = -1;
+cudaStream_t g_tu106_dq_side = nullptr;   // iq_dequant_tu106_side_stream (benches): the stream whose dequantize takes g_tu106_dq_side_ctas blocks a multiprocessor
+int g_tu106_dq_side_ctas = 0;             // (0: the grid of every other launch)
+bool tu106_dq_on(int dev) {
+    if (g_tu106_dq_force >= 0) return g_tu106_dq_force != 0;
+    static signed char per_dev[64];   // 0 unknown, 1 off, 2 on
+    if (per_dev[dev] == 0) {
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        const char* sub = std::getenv("STRATA_TU106_PF_DQ");
+        per_dev[dev] = strata::sm75_switch("STRATA_TU106_PF", major, minor) && (sub == nullptr || std::atoi(sub) != 0) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+}
+// launches dequant_tu106_kernel when the switch is on and it has the format (false: the caller runs the old kernel)
+bool dequant_tu106(int ty, const void* src0, const void* src1, int per_row, int64_t n_sb, void* y, cudaStream_t st) {
+    int dev = 0;
+    if (n_sb <= 0 || n_sb > (1ll << 30) || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || !tu106_dq_on(dev) ||
+        (((uintptr_t) src0 | (uintptr_t) src1 | (uintptr_t) y) & 15) != 0)
+        return false;
+    static int sms[64];
+    if (sms[dev] == 0) cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
+    // the grid: every warp one step (8 x DQT_K super-blocks) when that is fewer than 4 blocks a multiprocessor (a gate/up matrix at q4_lite: 128 blocks, a down's: 64)
+    const int side = g_tu106_dq_side_ctas > 0 && st == g_tu106_dq_side ? g_tu106_dq_side_ctas : 4;
+    const unsigned grid = (unsigned) std::min<int64_t>((n_sb + 8 * DQT_K - 1) / (8 * DQT_K), side * (int64_t) std::max(sms[dev], 1));
+    const auto* a = (const uint8_t*) src0;
+    const auto* b = (const uint8_t*) src1;
+    auto* o = (__half*) y;
+    const int n = (int) n_sb;
+#define STRATA_DQT(T)                                                                                                  \
+    case T:                                                                                                            \
+        if (b) dequant_tu106_kernel<T, true><<<grid, 256, 0, st>>>(a, b, per_row, n, o);                               \
+        else dequant_tu106_kernel<T, false><<<grid, 256, 0, st>>>(a, nullptr, 0, n, o);                                \
+        return true;
+    switch (ty) {
+        STRATA_DQT(16) STRATA_DQT(17) STRATA_DQT(18) STRATA_DQT(21) STRATA_DQT(22) STRATA_DQT(29)
+        default: return false;
+    }
+#undef STRATA_DQT
+}
+}  // namespace
+void iq_dequant_tu106_force(int v) { g_tu106_dq_force = v; }
+void iq_dequant_tu106_side_stream(void* stream, int ctas) {
+    g_tu106_dq_side = (cudaStream_t) stream;
+    g_tu106_dq_side_ctas = stream != nullptr && ctas > 0 ? std::min(ctas, 4) : 0;
+}
+#else
+void iq_dequant_tu106_force(int) {}
+void iq_dequant_tu106_side_stream(void*, int) {}
+#endif
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
     if (n % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments\n"); std::exit(1); }
@@ -6307,6 +6519,9 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
         check("iq_dequant_f16");
         return;
     }
+#endif
+#if !defined(__HIPCC__)
+    if (scale == nullptr && dequant_tu106(t, src, nullptr, 0, n / 256, dst, (cudaStream_t) stream)) { check("iq_dequant_f16"); return; }
 #endif
     dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst, scale);
     check("iq_dequant_f16");
@@ -6349,6 +6564,10 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
         check("iq_dequant_gu_f16");
         return;
     }
+#endif
+#if !defined(__HIPCC__)
+    if (tail == nullptr && up != nullptr &&
+        dequant_tu106(t, gate, up, (int) per_row, 2 * n_ff * per_row, dst, (cudaStream_t) stream)) { check("iq_dequant_gu_f16"); return; }
 #endif
     dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
                                                                                            (__half*) dst, tail);
@@ -8295,6 +8514,59 @@ void native_expert_set_mode(int mode, int phase) {
     g_exp_phase = phase;
 }
 
+int g_tu106_exp = -1;   // native_expert_set_tu106 (the bench); -1 = STRATA_TU106_EXP, 0 = off, 1 = on
+void native_expert_set_tu106(int v) { g_tu106_exp = v; }
+
+// ---- STRATA_TU106_EXP: BEGIN (the TU106 experts; keep this block apart, other worktrees add theirs) --------------------
+#if STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+// TU106 (RTX 2070, 36 SMs) at q4_lite's shape (n_embd 2048, n_ff 512) takes the LDS layouts in place of Turing's mode 4
+// for the packs whose rows were measured (native_expert_bench --window: the real expert rows of Qwen4-35B-A3B GSQ-RCO,
+// cold weights, T = 1 / 2 / 3 / 4, us per VRAM call, every arm bitwise mode 4's):
+//   gate/up   down      mode 4 (before)        mode 7 (LDS)          mode 8 (fused)
+//   IQ3_S     IQ3_S     85 / 145 / 205 / 273   64 /  95 / 126 / 159   73 / 108 / 145 / 187
+//   IQ2_S     IQ3_S     83 / 139 / 187 / 278   60 /  85 / 104 / 149   57 /  85 / 104 / 151
+//   IQ3_XXS   IQ3_XXS   63 / 119 / 167 / 234   53 /  87 / 117 / 154   59 /  98 / 134 / 177
+//   IQ2_XS    IQ3_S     77 / 143 / 202 / 233   62 / 110 / 151 / 171   55 /  89 / 118 / 132
+//   IQ2_XXS   IQ3_S     75 / 125 / 179 / 235   57 /  83 / 112 / 141   55 /  82 / 111 / 140
+//   IQ1_M     IQ2_XXS   63 / 107 / 143 / 216   52 /  84 / 109 / 162   51 /  77 /  96 / 140
+// (8 groups of 16 / 32 / 64 entries, IQ3_S: 994 / 1960 / 3997 -> 361 / 706 / 1398).  IQ3_XXS / IQ3_S / IQ2_S gate/up:
+// mode 7 (native_gu_lds_kernel and the SwiGLU pass apart; its fused kernel is the slower one there); IQ2_XXS / IQ2_XS /
+// IQ1_M gate/up: mode 8 (native_gu_fused_kernel; IQ2_XS and IQ1_M have no LDS gate/up kernel); both with
+// native_down_lds_kernel.  Only the card's own mode 4 moves: STRATA_EXP_MODE, STRATA_EXPDEC=1, a striding (PCIe) call,
+// another shape and every other format keep their path.  STRATA_TU106_EXP=0 keeps mode 4 (as STRATA_SM75_PERF=0 does).
+int tu106_exp_em(int em0, const NativeExpertLayout& L) {
+    if (em0 != 4 || g_exp_mode >= 0 || std::getenv("STRATA_EXP_MODE") != nullptr) return em0;   // as sm75_down_em: only the card's own mode 4
+    int on = g_tu106_exp;
+    if (on < 0) {
+        static int per_dev[64];   // 0 unknown, else 1 = off, 2 = on
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return em0;
+        if (!per_dev[dev]) {
+            int major = 0, minor = 0;
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+            per_dev[dev] = 1 + strata::sm75_switch("STRATA_TU106_EXP", major, minor);
+        }
+        on = per_dev[dev] - 1;
+    }
+    if (on && !expdec_mode() && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0 && !L.gu_nib) {
+        switch (L.d_type) {
+            case 16: case 17: case 18: case 21: case 22: break;
+            default: return em0;
+        }
+        switch (L.gu_type) {
+            case 16: case 17: case 29: return 8;
+            case 18: case 21: case 22: return 7;
+            default: break;
+        }
+    }
+    return em0;
+}
+#else
+int tu106_exp_em(int em0, const NativeExpertLayout&) { return em0; }
+#endif
+// ---- STRATA_TU106_EXP: END -------------------------------------------------------------------------------------------------
+
 namespace {
 bool g_grouped_v1 = env_on("STRATA_GROUPED_V1");
 #include "i8_expert.cuh"   // OWN-I8: our own int8 dot-product kernels (native_expert_i8 below)
@@ -9235,7 +9507,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     // CUDA: the AMD layouts launch a block row per possible group, so a call that strides (a verify window's PCIe
     // call, grid_groups 1..cap) keeps the CUDA layout: V100, 0 groups 11.3 vs 6.5 us, 1 group of 2 29.6 vs 21.3
-    const int em0 = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : exp_mode();
+    const int em0 = tu106_exp_em((grid_groups > 0 && grid_groups < cap_groups) ? 0 : exp_mode(), L);
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     // Opt-in IQ3_S / IQ3_XXS / IQ2_S / IQ4_XS NT=512 GU + sub8_512 Down for routed-only (non-sh9) layers (STRATA_IQ3_SH9=1).
     if (!v1 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && em0 == 8 && g_exp_phase == 0 &&

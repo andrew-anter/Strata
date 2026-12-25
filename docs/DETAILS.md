@@ -1371,6 +1371,11 @@ Options that change answers stay separate: `STRATA_SELECT_SIMT=1|2`, `STRATA_PA_
 (Q2_0 pack, 7.5 card only), `STRATA_PF_FUSED_Q2N=1` (the native Q2_0 pack's prompt experts on sm_80+, below) and
 `STRATA_BF16_TC=1` with `STRATA_XN_F16`.
 
+`STRATA_TU106_EXP` (bitwise, 7.5 card only): the verify window's VRAM expert call at n_embd 2048 / n_ff 512 with IQ gate/up
+and down rows takes the LDS expert layouts (`STRATA_EXP_MODE` 7 and 8, other cards' defaults) in place of `STRATA_SM75_EXP`'s mode 4. On an RTX 2070
+with the Qwen4-35B-A3B GSQ-RCO rows, a call of T = 1 / 2 / 3 / 4 tokens runs 1.2x to 2x faster (IQ3_S gate/up and down:
+85 / 144 / 207 / 247 -> 64 / 94 / 127 / 146 us). `=0` keeps mode 4; `STRATA_EXP_MODE` and `STRATA_EXPDEC=1` keep their own paths.
+
 ### The native Q2_0 pack's prompt experts on the fused int8 kernels (`STRATA_PF_FUSED_Q2N=1`, opt-in, sm_80+)
 
 A PC whose CPU lacks the AVX-512 set that setup looks for gets the native Q2_0 pack. On a CUDA card of sm_80 or newer its

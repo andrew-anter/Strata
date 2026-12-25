@@ -37,6 +37,7 @@
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/kfd_quiet.hpp"   // LOAD: the first prompt's buffers at init (integrated gfx11, Linux HIP)
 #include "strata/core/rdna23_opt.hpp"
+#include "strata/core/sm75_series.hpp"
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 #include <cuda_runtime.h>
 #include "strata/core/nv8211.hpp"
@@ -1847,6 +1848,13 @@ struct Prefill::Impl {
     size_t grp_n = 0, grp_tk = 0;        // int32s allocated; T_max * K (the offset of slot, and of src past it)
     uint16_t* dq_gu[DQ] = {};
     uint16_t* dq_d[DQ] = {};
+    // STRATA_TU106_PF_OV (pf_tu106_dq_overlap above): the FP16 expert path dequantizes an expert's down matrix on this stream, under its gate/up GEMM.
+    // dq_ev[0]: the gate/up dequantize on the compute stream is done (the side stream may read the blob and the ring slot from there); dq_ev[1]: the
+    // down matrix is dequantized (the down GEMM waits for it).  The stream and the two events are made at the first expert that would use them;
+    // the stream stays nullptr on any other card.  dq_ovl: the switch for this device, -1 until it is asked.
+    cudaStream_t dq_side = nullptr;
+    int dq_ovl = -1;
+    cudaEvent_t dq_ev[2] = {};
     // Few-row experts on the FP16 path (fewrows.hpp, STRATA_PF_FEWROWS): fr_xq: the layer's T rows as q8_1 (the grouped
     // kernels' activations); fr_rec: one plan record per expert position of the layer; fr_scr: the grouped kernels' scratch.
     void* fr_xq = nullptr;
@@ -2097,6 +2105,10 @@ void Prefill::release() {
     }
     if (impl_->p2p_ev) cudaEventDestroy(impl_->p2p_ev);
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
+    if (impl_->dq_side) { (void) cudaStreamDestroy(impl_->dq_side); impl_->dq_side = nullptr; }
+    impl_->dq_ovl = -1;
+    for (cudaEvent_t& e : impl_->dq_ev)
+        if (e) { (void) cudaEventDestroy(e); e = nullptr; }
     if (impl_->fr_xq) cudaFree(impl_->fr_xq);
     if (impl_->fr_rec) cudaFree(impl_->fr_rec);
     if (impl_->fr_scr) cudaFree(impl_->fr_scr);
@@ -2220,6 +2232,19 @@ struct MmqPlan {
     // launches run whole tiles on every visible GPU (mmq::whole_tiles), so its full groups may be taken in row-count order
     std::vector<char> group_sort;
 };
+// STRATA_TU106_PF_OV (STRATA_TU106_PF's sub-switch: on by default on a compute capability 7.5 card, =0 off): the FP16 expert path dequantizes an expert's down
+// matrix on a side stream, under its gate/up GEMM (the same kernel on the same bytes).  Asked once per Prefill, for the device it runs on.
+bool pf_tu106_dq_overlap() {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_TU106_PF_OV");
+    if (v != nullptr && std::atoi(v) == 0) return false;
+    int dev = 0, major = 0, minor = 0;
+    return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && strata::sm75_switch("STRATA_TU106_PF", major, minor);
+#endif
+}
 // Volta (sm_70): MMQ runs on dp4a there (no int8 tensor cores).  pf_wmma(): the layers MMQ would take, and the IQ1_M
 // ones the FP16 path would, run as one launch per expert group on FP16 tensor-core tiles instead
 // (strata::kernels::gemm_iq_f16_grouped: each weight superblock dequantized once into shared memory by the FP16 path's
@@ -9024,6 +9049,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
                             }
                             const int q = (int) (j % DQ);
+                            bool side_dq = false;   // this expert's down matrix is dequantized on the side stream (STRATA_TU106_PF_OV, below)
                             if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                                 const auto& f = lay.fmt[(size_t) l];
@@ -9031,12 +9057,40 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
                                                                    m.dq_gu[q], m.cs,
                                                                    (f.gu_type == kNvfp4 && f.tail_off) ? (const float*) (blob_dev + f.tail_off) : nullptr);
-                                strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.cs,
-                                                                (f.d_type == kNvfp4 && f.tail_off) ? (const float*) (blob_dev + f.tail_off) + 2 : nullptr);
+                                const float* const dscale = (f.d_type == kNvfp4 && f.tail_off) ? (const float*) (blob_dev + f.tail_off) + 2 : nullptr;
+                                // STRATA_TU106_PF_OV (pf_tu106_dq_overlap): the down matrix's dequantize on the side stream, under this expert's gate/up GEMM.  The same
+                                // kernel on the same bytes, another stream: the side stream waits for the gate/up dequantize (on the compute stream, which comes
+                                // after the down GEMM that last read ring slot q), the down GEMM waits for the down's dequantize (below), and a staging slot is
+                                // released from the side stream, whose kernel is the blob's last reader.
+                                if (m.dq_ovl < 0) m.dq_ovl = pf_tu106_dq_overlap() ? 1 : 0;
+                                if (m.dq_ovl == 1 && m.dq_side == nullptr) {   // the stream and the two events, once
+                                    cudaStream_t s = nullptr;
+                                    cudaEvent_t e0 = nullptr, e1 = nullptr;
+                                    if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess && cudaEventCreateWithFlags(&e0, cudaEventDisableTiming) == cudaSuccess &&
+                                        cudaEventCreateWithFlags(&e1, cudaEventDisableTiming) == cudaSuccess) {
+                                        m.dq_side = s;
+                                        m.dq_ev[0] = e0;
+                                        m.dq_ev[1] = e1;
+                                    } else {   // the one stream, as before
+                                        cudaGetLastError();
+                                        m.dq_ovl = 0;
+                                        if (e0) cudaEventDestroy(e0);
+                                        if (s) cudaStreamDestroy(s);
+                                    }
+                                }
+                                if (m.dq_side != nullptr) {
+                                    cudaEventRecord(m.dq_ev[0], m.cs);
+                                    cudaStreamWaitEvent(m.dq_side, m.dq_ev[0], 0);
+                                    strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.dq_side, dscale);
+                                    cudaEventRecord(m.dq_ev[1], m.dq_side);
+                                    side_dq = true;
+                                } else {
+                                    strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.cs, dscale);
+                                }
                             } else {
                                 blob_dequant_f16(blob_dev, m.dq_gu[q], m.dq_d[q], m.cs);
                             }
-                            if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                            if (slot >= 0) { cudaEventRecord(m.used[slot], side_dq ? m.dq_side : m.cs); m.used_of[slot] = slot; }
                             const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
                             pt.mark(kPfGemmGU, cs);
                             m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * kFF2, ne, kFF2, N);
@@ -9051,6 +9105,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // gate/up input (Xs above) is handled the same way.
                             if (had_d) strata::kernels::hadamard_rows_f16(m.Hh + o0 * kFF, ne, kFF, had_block, had_sh, m.cs);
                             pt.mark(kPfGemmD, cs);
+                            if (side_dq) cudaStreamWaitEvent(m.cs, m.dq_ev[1], 0);   // the down matrix's dequantize on the side stream is done
                             m.gemm.f16(m.Hh + o0 * kFF, m.dq_d[q], m.Dm + o0 * N, ne, N, kFF);
                             return true;
                         };

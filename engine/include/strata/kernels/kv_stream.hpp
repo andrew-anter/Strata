@@ -106,6 +106,15 @@ struct KvResolveGroups {
 void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, const int32_t* steps, int64_t cap,
                               const QsaShapes& s, void* stream);
 
+/// kv_stream_resolve's two launches apart, each named by `variant` (never the environment), for kv_stream_parity's bench:
+/// 0 the kernels it always ran, 1 STRATA_TU106_QSA_RESOLVE's (core/tu106_qsa.hpp) on any CUDA card.  The resolve leaves the
+/// call's misses placed with their slots not yet filled; the copy fills those of the map's last resolve (its `copy_ctas` CTAs).
+/// The same map and the same bytes in the slots as kv_stream_resolve's.  CUDA only; nothing launched on HIP.
+void kv_stream_resolve_only(const KvStreamMap& m, const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap,
+                            const QsaShapes& s, void* stream, int variant);
+void kv_stream_copy_only(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                         const QsaShapes& s, void* stream, int variant, int copy_ctas);
+
 /// The static ring table `block -> block % n_slots`.
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream);
 

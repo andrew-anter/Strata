@@ -18,7 +18,8 @@ void ck(cudaError_t e) {
     }
 }
 struct Case { int64_t ctx, queries; int mode; };
-bool check(Case c) {
+// `coop`: the case ran TU106's cooperative top-k beside the two dispatches
+bool check(Case c, bool& coop) {
     // the score-row stride: the 262144 capacity, or the case's own context past it (the 1M cases)
     const int64_t stride = std::max<int64_t>(262144, c.ctx) / 4 + 2;
     const auto s = k::qsa_real_shapes();
@@ -43,20 +44,24 @@ bool check(Case c) {
     if (c.mode == 3) active = 0;
     if (c.mode == 4) active = stride + 1;
     float* ds = nullptr;
-    int32_t *dt = nullptr, *da = nullptr, *db = nullptr;
+    int32_t *dt = nullptr, *da = nullptr, *db = nullptr, *dc = nullptr;
     ck(cudaMalloc(&ds, scores.size() * sizeof(float)));
     ck(cudaMalloc(&dt, steps.size() * sizeof(int32_t)));
     ck(cudaMalloc(&da, (size_t)(c.queries * cap) * sizeof(int32_t)));
     ck(cudaMalloc(&db, (size_t)(c.queries * cap) * sizeof(int32_t)));
+    ck(cudaMalloc(&dc, (size_t)(c.queries * cap) * sizeof(int32_t)));
     ck(cudaMemcpy(ds, scores.data(), scores.size() * sizeof(float), cudaMemcpyHostToDevice));
     ck(cudaMemcpy(dt, steps.data(), steps.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
     // No bound: the exact capacity-based dispatch used by captured decode.
     k::qsa_block_topk(ds, dt, c.queries, stride, cap, s, da, nullptr);
     k::qsa_block_topk(ds, dt, c.queries, stride, cap, s, db, nullptr, active);
+    // TU106's cooperative top-k (core/tu106_qsa.hpp) named on any card where its CTAs fit; nothing launched elsewhere
+    coop = k::qsa_block_topk_variant(ds, dt, c.queries, stride, cap, dc, nullptr, 1);
     ck(cudaDeviceSynchronize());
-    std::vector<int32_t> a((size_t)(c.queries * cap)), b(a.size());
+    std::vector<int32_t> a((size_t)(c.queries * cap)), b(a.size()), d(a.size());
     ck(cudaMemcpy(a.data(), da, a.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
     ck(cudaMemcpy(b.data(), db, b.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    ck(cudaMemcpy(d.data(), dc, d.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
     bool ok = true;
     for (int64_t i = 0; i < c.queries; ++i) {
         const int64_t w = steps[(size_t)(i * k::kStepCount + k::kStepWidth)];
@@ -66,8 +71,14 @@ bool check(Case c) {
             ok = false;
             break;
         }
+        if (coop && !std::equal(b.begin() + i * cap, b.begin() + i * cap + w, d.begin() + i * cap)) {
+            std::fprintf(stderr, "FAIL ctx=%lld queries=%lld mode=%d row=%lld: the cooperative top-k's ids differ\n",
+                         (long long)c.ctx, (long long)c.queries, c.mode, (long long)i);
+            ok = false;
+            break;
+        }
     }
-    ck(cudaFree(ds)); ck(cudaFree(dt)); ck(cudaFree(da)); ck(cudaFree(db));
+    ck(cudaFree(ds)); ck(cudaFree(dt)); ck(cudaFree(da)); ck(cudaFree(db)); ck(cudaFree(dc));
     return ok;
 }
 }
@@ -95,8 +106,18 @@ int main() {
         // rows with random scores, ties, an odd query count and a batch of one
         {524284, 256, 0}, {524288, 256, 0}, {600000, 256, 0}, {1000000, 256, 0}, {1000000, 257, 0}, {1000000, 1, 0},
         {1000000, 256, 1}, {1000000, 256, 2},
+        // a decode window's 1-4 rows, where TU106's cooperative top-k runs: long contexts, a short one where every cell is
+        // selected, a partial tail block, all ties and a few
+        {1111, 1, 0}, {1111, 4, 0}, {4095, 3, 0}, {8192, 2, 0}, {131072, 2, 0}, {131072, 3, 0}, {131072, 4, 0},
+        {131075, 4, 0}, {200000, 4, 2}, {262144, 4, 1}, {90108, 4, 0},
     };
-    for (const auto c : cases) if (!check(c)) return 1;
-    std::puts("PASS: 28 top-k active-bound cases, selected IDs bitwise identical");
+    int n_coop = 0;
+    for (const auto c : cases) {
+        bool coop = false;
+        if (!check(c, coop)) return 1;
+        n_coop += coop;
+    }
+    std::printf("PASS: %zu top-k active-bound cases, selected IDs bitwise identical (%d also through the cooperative top-k)\n",
+                sizeof(cases) / sizeof(cases[0]), n_coop);
     return 0;
 }

@@ -6,6 +6,7 @@
 #include "strata/quant/dot_x4_policy.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
+#include "strata/kernels/cpu/iq_avx512bw.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
@@ -281,6 +282,20 @@ bool native_experts_available() noexcept { return true; }
 bool iq512_supported(int type) noexcept {
     return type == 16 || type == 17 || type == 18 || type == 21 || type == 22;
 }
+
+namespace {
+// Formats where iq_avx512bw.cpp wins on Skylake-SP (AVX-512 F/BW/DQ/VL, no VNNI) while staying bit-exact to AVX-2.
+// Defined here (baseline TU) so wide-ISA code is never touched before cpu_avx512bw_ok() (#795).
+bool iq512bw_gu_handles(int type, int nt, bool invariant) noexcept {
+    if (invariant) return nt >= 2 && (type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 29);
+    if (nt == 1) return type == 21 || type == 22;
+    return type == 21 || type == 22 || type == 16 || type == 17 || type == 29;
+}
+bool iq512bw_down_handles(int type, int nt) noexcept {
+    if (nt == 1) return type == 21 || type == 22;
+    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 29;
+}
+}  // namespace
 
 bool iq256_supported(int type) noexcept {
     return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23;
@@ -792,6 +807,16 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         tq_gu_rows(tq_isa(), f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
+    // AVX-512BW (Skylake-SP / Xeon W-2135: F/BW/DQ/VL, no VNNI): bit-exact to the AVX-2 path at every nt.
+    // STRATA_TU106_AVX512=0 (checked inside cpu_avx512bw_ok) or STRATA_NO_IQ512 restores AVX-2.
+#if defined(__x86_64__) || defined(_M_X64)
+    static const bool avx512bw = cpu_avx512bw_ok() && std::getenv("STRATA_NO_IQ512") == nullptr;
+    if (avx512bw && f.tail_off == 0 && flavour_avx2() && iq512bw_gu_handles(f.gu_type, nt, singleton_iq)) {
+        const bool ggml_order = singleton_iq || nt < mt_min || f.gu_type == 29;
+        iq512bw_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1, ggml_order);
+        return;
+    }
+#endif
     // A format with only an AVX-2 kernel (IQ4_XS, #415) takes it on AVX-2 CPUs only: an AVX-512 CPU keeps ggml-cpu for
     // it, as before (its rows would round differently).  Each kernel only for the formats it implements: falling
     // through an empty switch would leave ff unwritten instead of falling back to ggml-cpu.
@@ -966,6 +991,14 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         }
 #endif
     }
+    // AVX-512BW multi-token (and nt=1 fast-path) IQ down rows: bit-exact to dot_avx2 at every nt (both Default and WindowInvariant).
+#if defined(__x86_64__) || defined(_M_X64)
+    static const bool avx512bw_dn = cpu_avx512bw_ok() && std::getenv("STRATA_NO_IQ512") == nullptr;
+    if (avx512bw_dn && f.tail_off == 0 && flavour_avx2() && iq512bw_down_handles(f.d_type, nt)) {
+        iq512bw_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
+#endif
     // the older-CPU tier: IQ4_NL and Q2_0 down rows in 128-bit (ggml-cpu's dots for both are scalar here)
     static const bool avx1 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_IQ128") == nullptr;
     if (avx1 && iq128_down_supported(f.d_type)) {

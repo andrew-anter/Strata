@@ -15,7 +15,24 @@
 // `--plans` top-10 routings (0% or 50% of a token's experts shared with the previous token's), every plan's out rows
 // compared byte for byte first; interleaved trials, medians.  `--mode`: both arms' layout (-1 the card's default, a
 // GP100's mode 8; 0 the CUDA layout); `--variant`: the 4-bit gate/up kernel (-1 per format, 0 S, 1 P).
+//
+//     build/native_expert_bench --window <model.gguf> <layer[,layer...]> [--t 1,2,3,4] [--arms def,m0,m4,m8,tu]
+//                               [--plans 8] [--rounds 7] [--pool-mb 64] [--share 40] [--hit 85] [--phases 0|1] [--hot 0|1]
+//                               [--cap-groups 0|n] [--burn-ms 400]
+//
+// --window: a decode verify window's VRAM call on the layer's real expert rows at the compiled geometry.  T tokens
+// pick the top n_expert_used experts each, `--share` % of a token's picks taken from the earlier tokens' (so groups
+// hold 1..T entries); `--hit` % of the distinct experts are resident (the call's groups), cap = T x top-k as the
+// engine passes it.  `--plans` such windows per T; the calls rotate over a pool of `--pool-mb` MB of distinct experts
+// of the layer, so every call reads its weights cold from DRAM.  Arms (comma list, the first is the reference):
+// def (the card's default kernels), m<n> (STRATA_EXP_MODE=n), tu<n> (STRATA_TU106_EXP=n; 1 on, 0 off).  Every
+// plan's out rows of every arm are compared byte for byte with the reference's first; then rounds of all arms
+// interleaved (the order rotates), median and min us per call.  `--phases 1` also times gate/up + SwiGLU + q8_1
+// (phase 1) and the down (phase 2) alone.  `--cap-groups` n: the call's cap_groups (0: cap) - with `--share 100
+// --hit 100`, 1 is the prefill's few-rows call (one group of T entries).  `--burn-ms`: the reference arm's calls
+// before each timing, the card idling at a low clock between runs.
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -41,10 +58,12 @@ namespace cpu = strata::kernels::cpu;
 namespace K = strata::kernels;
 
 int nibble_main(int argc, char** argv);
+int window_main(int argc, char** argv);
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc >= 2 && std::strcmp(argv[1], "--nibble") == 0) return nibble_main(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "--window") == 0) return window_main(argc, argv);
     if (argc < 7) {
         std::fprintf(stderr, "usage: native_expert_bench <shard1.gguf> <layer[,layer]> <groups> <tokens> <ref mode> <mode> [iters]\n");
         return 2;
@@ -60,7 +79,8 @@ int main(int argc, char** argv) {
     const int iters = argc > 7 ? std::atoi(argv[7]) : 200;
     const int NTOK = 8;
     if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
-    const int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry
+    // the compiled expert geometry (Flash-Next 2560 / 640, q4_lite 2048 / 512)
+    const int64_t H = strata::core::kCompiledGeometry.n_embd, FF_FULL = strata::core::kCompiledGeometry.n_ff, FF = FF_FULL;
     int failures = 0;
     cudaStream_t s;
     cudaStreamCreate(&s);
@@ -87,7 +107,7 @@ int main(int argc, char** argv) {
         const size_t drow = dsz / H, drow_full = dsz_full / H;
         std::vector<uint8_t> blobs((size_t) G * f.bytes);
         for (int g = 0; g < G; ++g) {
-            const size_t E = (size_t) ((g * 37 + 5) % 256);
+            const size_t E = (size_t) ((g * 37 + 5) % strata::core::kCompiledGeometry.n_expert);
             uint8_t* b = blobs.data() + (size_t) g * f.bytes;
             std::memcpy(b, gguf.tensor_data(*t[0]) + E * ff.up_off, f.up_off);
             std::memcpy(b + f.up_off, gguf.tensor_data(*t[1]) + E * ff.up_off, f.up_off);
@@ -594,3 +614,377 @@ int nibble_main(int, char**) {
     return 2;
 }
 #endif
+
+// ------------------------------------------------------------------------------------------------ --window
+namespace {
+
+#define WB_CK(x)                                                                                                    \
+    do {                                                                                                            \
+        cudaError_t e_ = (x);                                                                                       \
+        if (e_ != cudaSuccess) {                                                                                    \
+            std::fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, cudaGetErrorString(e_));                 \
+            std::exit(2);                                                                                           \
+        }                                                                                                           \
+    } while (0)
+
+struct WPlan {
+    int ng = 0, ne = 0;
+    std::vector<int32_t> start, tok, dst;   // groups in first-appearance order, a group's entries in token order
+};
+
+// T tokens of top-k: token 0 picks k experts, every later token takes share % of its picks from the experts the
+// earlier tokens picked and the rest fresh; then each distinct expert is resident (a group of the VRAM call) with
+// probability hit % (at least one).  dst = token * k + slot, as the engine's (row of a cap = T * k output).
+WPlan w_route(std::mt19937& rng, int T, int k, int n_expert, int share, int hit) {
+    std::vector<int> seen, ids;   // ids[t * k + slot]
+    for (int t = 0; t < T; ++t) {
+        std::vector<int> cur;
+        if (t > 0 && share > 0) {
+            std::vector<int> p = seen;
+            std::shuffle(p.begin(), p.end(), rng);
+            cur.assign(p.begin(), p.begin() + std::min<int>((k * share + 50) / 100, (int) p.size()));
+        }
+        while ((int) cur.size() < k) {
+            const int e = (int) (rng() % (unsigned) n_expert);
+            if (std::find(cur.begin(), cur.end(), e) != cur.end()) continue;
+            if (t > 0 && share > 0 && std::find(seen.begin(), seen.end(), e) != seen.end()) continue;
+            cur.push_back(e);
+        }
+        std::shuffle(cur.begin(), cur.end(), rng);
+        for (int e : cur) {
+            ids.push_back(e);
+            if (std::find(seen.begin(), seen.end(), e) == seen.end()) seen.push_back(e);
+        }
+    }
+    std::vector<int> keep;
+    for (int e : seen)
+        if ((int) (rng() % 100u) < hit) keep.push_back(e);
+    if (keep.empty()) keep.push_back(seen[0]);
+    WPlan p;
+    for (int e : keep) {
+        p.start.push_back(p.ne);
+        for (int j = 0; j < (int) ids.size(); ++j)
+            if (ids[j] == e) {
+                p.tok.push_back(j / k);
+                p.dst.push_back(j);
+                ++p.ne;
+            }
+    }
+    p.start.push_back(p.ne);
+    p.ng = (int) keep.size();
+    return p;
+}
+
+struct WArm {
+    std::string name;
+    int mode = -1, tu = -1;   // tu: STRATA_TU106_EXP (-1: the switch)
+};
+
+}  // namespace
+
+int window_main(int argc, char** argv) {
+    if (argc < 4) {
+        std::fprintf(stderr, "usage: native_expert_bench --window <model.gguf> <layer[,layer]> [--t 1,2,3,4] [--arms def,m0,m4,m8,tu0,tu1] "
+                             "[--plans 8] [--rounds 7] [--pool-mb 64] [--share 40] [--hit 85] [--phases 0|1] [--hot 0|1] [--cap-groups 0|n]\n");
+        return 2;
+    }
+    const std::string path = argv[2];
+    std::vector<int> layers;
+    {
+        std::stringstream ss(argv[3]);
+        std::string t;
+        while (std::getline(ss, t, ',')) layers.push_back(std::atoi(t.c_str()));
+    }
+    std::vector<int> Ts = { 1, 2, 3, 4 };
+    std::vector<WArm> arms;
+    int plans = 8, rounds = 7, pool_mb = 64, share = 40, hit = 85, phases = 0, hot = 0, burn_ms = 400, cap_groups = 0;
+    for (int i = 4; i + 1 < argc; i += 2) {
+        const std::string a = argv[i], v = argv[i + 1];
+        std::vector<std::string> items;
+        {
+            std::stringstream ss(v);
+            std::string t;
+            while (std::getline(ss, t, ',')) items.push_back(t);
+        }
+        if (a == "--t") {
+            Ts.clear();
+            for (const auto& s : items) Ts.push_back(std::atoi(s.c_str()));
+        } else if (a == "--arms") {
+            for (const auto& s : items) {
+                WArm w;
+                w.name = s;
+                if (s == "def") {
+                } else if (s == "tu") {
+                    w.tu = 1;
+                } else if (s.rfind("tu", 0) == 0) {
+                    w.tu = std::atoi(s.c_str() + 2);
+                } else if (s.size() > 1 && s[0] == 'm') {
+                    w.mode = std::atoi(s.c_str() + 1);
+                } else {
+                    std::fprintf(stderr, "arm %s: def, m<n> or tu[<n>]\n", s.c_str());
+                    return 2;
+                }
+                arms.push_back(w);
+            }
+        } else if (a == "--plans") plans = std::max(1, std::atoi(v.c_str()));
+        else if (a == "--rounds") rounds = std::max(1, std::atoi(v.c_str()));
+        else if (a == "--pool-mb") pool_mb = std::max(1, std::atoi(v.c_str()));
+        else if (a == "--share") share = std::atoi(v.c_str());
+        else if (a == "--hit") hit = std::atoi(v.c_str());
+        else if (a == "--phases") phases = std::atoi(v.c_str());
+        else if (a == "--hot") hot = std::atoi(v.c_str());
+        else if (a == "--burn-ms") burn_ms = std::atoi(v.c_str());
+        else if (a == "--cap-groups") cap_groups = std::atoi(v.c_str());
+        else {
+            std::fprintf(stderr, "unknown option %s\n", a.c_str());
+            return 2;
+        }
+    }
+    if (arms.empty()) arms = { WArm{ "def", -1, -1 }, WArm{ "m0", 0, -1 }, WArm{ "m8", 8, -1 }, WArm{ "tu", -1, 1 } };
+    std::unique_ptr<strata::GgufModel> model;
+    try {
+        model = std::make_unique<strata::GgufModel>(strata::GgufModel::open(path));
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "native_expert_bench: %s\n", ex.what());
+        return 2;
+    }
+    const auto& geo = strata::core::kCompiledGeometry;
+    const int64_t H = geo.n_embd, FF = geo.n_ff;
+    const int TOPK = (int) geo.n_expert_used, NEXP = (int) geo.n_expert;
+    int tmax = 1;
+    for (int t : Ts) tmax = std::max(tmax, t);
+    const int64_t capmax = (int64_t) tmax * TOPK;
+    cudaDeviceProp prop{};
+    WB_CK(cudaGetDeviceProperties(&prop, 0));
+    std::printf("# device 0: %s, cc %d.%d, %d SMs, L2 %d KB; n_embd %lld n_ff %lld top-%d of %d; share %d%% hit %d%%, %d plans, %d rounds, pool %d MB, cap_groups %d\n",
+                prop.name, prop.major, prop.minor, prop.multiProcessorCount, prop.l2CacheSize / 1024, (long long) H,
+                (long long) FF, TOPK, NEXP, share, hit, plans, rounds, pool_mb, cap_groups > 0 ? std::min(cap_groups, tmax * TOPK) : 0);
+    {   // the card is the live server's: the bench must stay small
+        size_t freemb = 0, totmb = 0;
+        WB_CK(cudaMemGetInfo(&freemb, &totmb));
+        std::printf("# memory: %zu MiB free of %zu MiB\n", freemb >> 20, totmb >> 20);
+    }
+    cudaStream_t s;
+    WB_CK(cudaStreamCreate(&s));
+    cudaEvent_t e0, e1;
+    WB_CK(cudaEventCreate(&e0));
+    WB_CK(cudaEventCreate(&e1));
+    std::mt19937 rng(20261212);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> x((size_t) tmax * H);
+    for (auto& v : x) v = nd(rng);
+    void *dx = nullptr, *dxq = nullptr, *dscr = nullptr;
+    float* dout = nullptr;
+    WB_CK(cudaMalloc(&dx, x.size() * 4));
+    WB_CK(cudaMalloc(&dxq, (size_t) tmax * H / 32 * 36));
+    WB_CK(cudaMalloc(&dscr, K::native_expert_scratch_bytes(capmax, FF)));
+    WB_CK(cudaMalloc((void**) &dout, (size_t) capmax * H * 4));
+    WB_CK(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
+    K::quantize_q8_1_rows((const float*) dx, tmax, H, dxq, s);
+    long long bad = 0;
+    struct Row { std::string pair; int layer, T; double g, e; std::vector<double> us, mins; };
+    std::vector<Row> table;
+    for (int l : layers) {
+        const char* roles[3] = { "gate", "up", "down" };
+        const strata::TensorInfo* t[3] = {};
+        size_t sh[3] = {};
+        for (int r = 0; r < 3; ++r) t[r] = model->find("blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight", &sh[r]);
+        if (!t[0] || !t[1] || !t[2]) {
+            std::printf("layer %d: no expert tensors\n", l);
+            ++bad;
+            continue;
+        }
+        const int gu = (int) t[0]->type, dt = (int) t[2]->type;
+        if (!K::native_expert_supported(gu, dt, H, FF)) {
+            std::printf("layer %d: %s/%s not supported\n", l, ggml_type_name((ggml_type) gu), ggml_type_name((ggml_type) dt));
+            ++bad;
+            continue;
+        }
+        const auto L = K::native_expert_layout(gu, dt, H, FF);
+        const size_t stride = (L.bytes + 255) / 256 * 256;   // ExpertCache::slot_stride
+        // (at most 96 MB: the card is the live server's; a blob then comes back after 1.6+ calls, long after it left the 4 MB L2)
+        size_t want = std::max<size_t>((size_t) 2 * capmax, ((size_t) pool_mb << 20) / stride);
+        if (hot) want = 1;
+        const int P = (int) std::min<size_t>((size_t) NEXP, hot ? want : std::min(want, ((size_t) 96 << 20) / stride));
+        if (!hot && P < 2 * capmax && P * (size_t) stride < (4u << 22)) std::printf("layer %d: WARNING pool %d experts x %.2f MB is under 4x L2\n", l, P, L.bytes / 1e6);
+        std::vector<uint8_t> host((size_t) P * stride, 0);
+        const size_t gu_bytes = L.up_off, d_bytes = L.bytes - L.down_off;
+        for (int i = 0; i < P; ++i) {
+            const size_t E = (size_t) ((i * 37 + 5) % NEXP);   // distinct experts (37 is odd)
+            uint8_t* b = host.data() + (size_t) i * stride;
+            std::memcpy(b, model->shard(sh[0]).tensor_data(*t[0]) + E * gu_bytes, gu_bytes);
+            std::memcpy(b + L.up_off, model->shard(sh[1]).tensor_data(*t[1]) + E * gu_bytes, gu_bytes);
+            std::memcpy(b + L.down_off, model->shard(sh[2]).tensor_data(*t[2]) + E * d_bytes, d_bytes);
+        }
+        uint8_t* pool = nullptr;
+        WB_CK(cudaMalloc((void**) &pool, host.size()));
+        WB_CK(cudaMemcpy(pool, host.data(), host.size(), cudaMemcpyHostToDevice));
+        const std::string pair = std::string(ggml_type_name((ggml_type) gu)) + "/" + ggml_type_name((ggml_type) dt);
+        std::printf("# layer %d %s: blob %.2f MB, pool %d experts (%.0f MB)\n", l, pair.c_str(), L.bytes / 1e6, P,
+                    (double) P * stride / 1e6);
+        for (int T : Ts) {
+            if (T < 1) continue;
+            const int64_t cap = (int64_t) T * TOPK;
+            std::vector<WPlan> ps;
+            double mg = 0, me = 0;
+            for (int i = 0; i < plans; ++i) {
+                ps.push_back(w_route(rng, T, TOPK, NEXP, share, hit));
+                mg += ps.back().ng;
+                me += ps.back().ne;
+            }
+            mg /= plans;
+            me /= plans;
+            // NC calls: call c runs plan c % plans on the pool's experts from (c * cap) on: consecutive calls read
+            // different blobs, every blob comes back only after the whole pool (>> L2)
+            const int NC = plans * std::max(2, (int) ((P + cap - 1) / cap));
+            // a call's record in int32: ptr[cap] (2 each), start[cap + 1], n_groups, dst[cap], tok[cap]; even, so every
+            // record's ptr is 8-byte aligned
+            const size_t rec = ((size_t) cap * 5 + 2 + 1) & ~(size_t) 1;
+            std::vector<int32_t> hrec((size_t) NC * rec, 0);
+            for (int c = 0; c < NC; ++c) {
+                const WPlan& p = ps[(size_t) (c % plans)];
+                int32_t* r = hrec.data() + (size_t) c * rec;
+                auto* ptr = reinterpret_cast<unsigned long long*>(r);
+                for (int g = 0; g < p.ng; ++g)
+                    ptr[g] = (unsigned long long) (pool + (size_t) ((c * cap + g) % P) * stride);
+                int32_t* st = r + 2 * cap;
+                for (int g = 0; g <= p.ng; ++g) st[g] = p.start[(size_t) g];
+                st[cap + 1] = p.ng;   // n_groups
+                int32_t* dst = st + cap + 2;
+                int32_t* tok = dst + cap;
+                for (int e = 0; e < p.ne; ++e) {
+                    dst[e] = p.dst[(size_t) e];
+                    tok[e] = p.tok[(size_t) e];
+                }
+            }
+            int32_t* drec = nullptr;
+            WB_CK(cudaMalloc((void**) &drec, hrec.size() * 4));
+            WB_CK(cudaMemcpy(drec, hrec.data(), hrec.size() * 4, cudaMemcpyHostToDevice));
+            const WArm* cur = nullptr;
+            int cur_phase = 0;
+            const int64_t cg = cap_groups > 0 ? std::min<int64_t>(cap_groups, cap) : cap;   // the call's cap_groups
+            auto call = [&](int c) {
+                int32_t* r = drec + (size_t) c * rec;
+                int32_t* st = r + 2 * cap;
+                K::native_expert_grouped(L, reinterpret_cast<const unsigned long long*>(r), st, st + cap + 1, st + cap + 2,
+                                         st + cap + 2 + cap, cg, cap, dxq, dscr, dout, s, 0);
+            };
+            auto apply = [&](const WArm& a, int phase) {
+                cur = &a;
+                cur_phase = phase;
+                K::native_expert_set_mode(a.mode, phase);
+                K::native_expert_set_tu106(a.tu);
+            };
+            // every plan, every arm: the entries' out rows byte for byte the reference arm's
+            std::vector<long long> dplans(arms.size(), 0), dvals(arms.size(), 0);
+            std::vector<double> worst(arms.size(), 0.0);
+            std::vector<float> ref((size_t) cap * H), got((size_t) cap * H);
+            for (int pi = 0; pi < plans; ++pi) {
+                const WPlan& p = ps[(size_t) pi];
+                for (size_t a = 0; a < arms.size(); ++a) {
+                    apply(arms[a], 0);
+                    WB_CK(cudaMemsetAsync(dout, a == 0 ? 0xFF : 0x7F, (size_t) cap * H * 4, s));
+                    call(pi);
+                    std::vector<float>& o = a == 0 ? ref : got;
+                    WB_CK(cudaMemcpyAsync(o.data(), dout, o.size() * 4, cudaMemcpyDeviceToHost, s));
+                    WB_CK(cudaStreamSynchronize(s));
+                    if (a == 0) continue;
+                    long long d = 0;
+                    const int nec = (int) p.start[(size_t) std::min<int64_t>(cg, p.ng)];   // --cap-groups: the call's groups' entries only
+                    for (int e = 0; e < nec; ++e) {
+                        const size_t row = (size_t) p.dst[(size_t) e] * H;
+                        for (int64_t i = 0; i < H; ++i)
+                            if (std::memcmp(&ref[row + i], &got[row + i], 4) != 0) {
+                                ++d;
+                                const double rv = ref[row + i], gv = got[row + i];
+                                worst[a] = std::fmax(worst[a], std::fabs(rv - gv) / (std::fabs(rv) + 1e-6));
+                            }
+                    }
+                    dvals[a] += d;
+                    dplans[a] += d != 0;
+                }
+            }
+            // timing: rounds of every arm (rotating order), NC calls each
+            const int nph = phases ? 3 : 1;
+            std::vector<std::vector<std::vector<double>>> tm(arms.size(), std::vector<std::vector<double>>(nph));
+            for (int ph = 0; ph < nph; ++ph) {
+                {   // clocks first: the card idles at a low clock between runs, so the reference arm runs for burn_ms
+                    apply(arms[0], 0);
+                    WB_CK(cudaEventRecord(e0, s));
+                    for (int c = 0;; ++c) {
+                        call(c % NC);
+                        if (c % 32 == 31) {
+                            WB_CK(cudaEventRecord(e1, s));
+                            WB_CK(cudaEventSynchronize(e1));
+                            float ms = 0;
+                            WB_CK(cudaEventElapsedTime(&ms, e0, e1));
+                            if (ms >= (float) burn_ms) break;
+                        }
+                    }
+                }
+                // warm-up: every arm gets >= 80 launches of the phase first
+                const int warm = std::max(1, (80 + NC - 1) / NC);
+                for (size_t a = 0; a < arms.size(); ++a)
+                    for (int w = 0; w < warm; ++w) {
+                        apply(arms[a], ph);
+                        for (int c = 0; c < NC; ++c) call(c);
+                    }
+                for (int r = 0; r < rounds; ++r)
+                    for (size_t j = 0; j < arms.size(); ++j) {
+                        const size_t a = (j + (size_t) r) % arms.size();
+                        apply(arms[a], ph);
+                        WB_CK(cudaEventRecord(e0, s));
+                        for (int c = 0; c < NC; ++c) call(c);
+                        WB_CK(cudaEventRecord(e1, s));
+                        WB_CK(cudaEventSynchronize(e1));
+                        float ms = 0;
+                        WB_CK(cudaEventElapsedTime(&ms, e0, e1));
+                        tm[a][(size_t) ph].push_back(1e3 * ms / NC);
+                    }
+            }
+            WB_CK(cudaGetLastError());
+            std::printf("layer %2d %-15s T=%d cap %3lld: groups %.1f entries %.1f (%.1f MB/call)\n", l, pair.c_str(), T,
+                        (long long) cap, mg, me, mg * L.bytes / 1e6);
+            Row row{ pair, l, T, mg, me, {}, {} };
+            double base = 0;
+            for (size_t a = 0; a < arms.size(); ++a) {
+                double med[3] = {}, mn[3] = {};
+                for (int ph = 0; ph < nph; ++ph) {
+                    auto v = tm[a][(size_t) ph];
+                    std::sort(v.begin(), v.end());
+                    med[ph] = v[v.size() / 2];
+                    mn[ph] = v.front();
+                }
+                if (a == 0) base = mn[0];
+                row.us.push_back(med[0]);
+                row.mins.push_back(mn[0]);
+                std::printf("    %-8s min %8.2f us (median %8.2f)  x%.3f  %6.1f GB/s", arms[a].name.c_str(), mn[0], med[0], base / mn[0],
+                            mg * L.bytes / mn[0] / 1e3);
+                if (phases) std::printf("  | gu+swiglu %7.2f  down %7.2f (medians)", med[1], med[2]);
+                if (a == 0) std::printf("  | reference\n");
+                else if (dvals[a]) std::printf("  | DIFFERS: %lld values in %lld of %d plans, worst rel %.2e\n", dvals[a], dplans[a], plans, worst[a]);
+                else std::printf("  | bitwise equal (%d plans)\n", plans);
+                bad += dvals[a] != 0;
+            }
+            table.push_back(row);
+            K::native_expert_set_mode(-1, 0);
+            K::native_expert_set_tu106(-1);
+            cudaFree(drec);
+        }
+        cudaFree(pool);
+    }
+    std::printf("\n# us per call: min/median\n# layer pair T groups entries");
+    for (const auto& a : arms) std::printf(" %s", a.name.c_str());
+    std::printf("\n");
+    for (const Row& r : table) {
+        std::printf("%d %s %d %.1f %.1f", r.layer, r.pair.c_str(), r.T, r.g, r.e);
+        for (size_t a = 0; a < r.us.size(); ++a) std::printf(" %.1f/%.1f", r.mins[a], r.us[a]);
+        std::printf("\n");
+    }
+    cudaFree(dx);
+    cudaFree(dxq);
+    cudaFree(dscr);
+    cudaFree(dout);
+    std::printf("native_expert_bench --window: %lld arm comparisons differ\n", bad);
+    return bad ? 1 : 0;
+}

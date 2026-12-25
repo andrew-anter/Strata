@@ -1579,6 +1579,14 @@ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
     else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; }
     else if (st.kv_int8) { pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale; }
     else { pools.k_pool = st.k_pool; pools.v_pool = st.v_pool; }
+    // A streamed INT8 layer (KV streaming: the page table has -1 where the resolve could not make a block resident): its
+    // host copy, for the decode attention kernel that reads those cells from there instead of masking them (TU106).
+    if (st.kv_mode == 1 && st.kv_int8) {
+        pools.host_k_q = st.host.k_q;
+        pools.host_v_q = st.host.v_q;
+        pools.host_k_scale = st.host.k_scale;
+        pools.host_v_scale = st.host.v_scale;
+    }
     return pools;
 }
 
